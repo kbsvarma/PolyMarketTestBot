@@ -534,6 +534,9 @@ crypto_direction_profiles:
     # the slot is freed immediately so the next window can enter.  A second slot
     # is needed for the overlap window while the first bracket waits for settlement.
     max_concurrent_brackets: 2
+    # Allow a second Phase-1 entry in the same window once the first bracket is
+    # BRACKET_COMPLETE (both legs locked, position market-neutral, no added risk).
+    max_entries_per_window: 2
 
   kalshi_btc_5m:
     venue: "kalshi"

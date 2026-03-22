@@ -179,7 +179,7 @@ class BracketExecutor:
         self._client = client
         self.execution_mode = str(getattr(client, "execution_mode", "live")).lower()
         self._positions: dict[str, BracketPosition] = {}  # position_id → pos
-        self._window_pos: dict[str, str] = {}             # "BTC_{ts}" → position_id
+        self._window_entry_count: dict[str, int] = {}     # "BTC_{ts}" → # Phase-1 entries placed this window
         self._closed_window_summaries: dict[tuple[int, str], dict[str, Any]] = {}
         # Lifetime signal filter counters — written to audit at each window close
         # so we can track which entry-filter rules are blocking the most signals.
@@ -898,12 +898,19 @@ class BracketExecutor:
             logger.debug("BracketExecutor: execute_enabled=false — signal skipped")
             return False
 
-        # ── Guard: one bracket per asset per window ──────────────────────
+        # ── Guard: max entries per asset per window ───────────────────────
+        # Default (max_entries_per_window=1) preserves original one-per-window
+        # behaviour.  Set to 2+ to allow re-entry after a BRACKET_COMPLETE:
+        # once both legs are locked the position is market-neutral so the slot
+        # is genuinely free for another Phase-1 in the same window.
         window_key = f"{event.asset}_{event.window_open_ts}"
-        if window_key in self._window_pos:
+        entries_so_far = self._window_entry_count.get(window_key, 0)
+        max_entries = int(getattr(self._cfg, "max_entries_per_window", 1) or 1)
+        if entries_so_far >= max_entries:
             logger.warning(
-                "BracketExecutor: bracket already open  asset={} window={} — skip",
-                event.asset, event.window_open_ts,
+                "BracketExecutor: window entry limit reached  asset={} window={} "
+                "entries={} max={} — skip",
+                event.asset, event.window_open_ts, entries_so_far, max_entries,
             )
             return False
 
@@ -1471,7 +1478,7 @@ class BracketExecutor:
         # PASSIVE_LIMIT: stays PHASE1_PENDING; tick() polls for fill.
 
         self._positions[position_id] = pos
-        self._window_pos[window_key] = position_id
+        self._window_entry_count[window_key] = self._window_entry_count.get(window_key, 0) + 1
 
         self._audit({
             "type": "PHASE1_ORDER_PLACED",
@@ -3023,6 +3030,26 @@ class BracketExecutor:
         )
 
         if fully_filled:
+            # If the order isn't cleanly FILLED/MATCHED the near-full tolerance
+            # path fired: a small residual (< 0.5 shares) may still be resting on
+            # the book.  Cancel it now so it can't fill unexpectedly and create an
+            # untracked position — especially important when max_entries_per_window>1
+            # allows a second Phase-1 entry in the same window.
+            if status not in {"FILLED", "MATCHED"}:
+                try:
+                    await self._client.cancel_order(order_id)
+                    logger.info(
+                        "BracketExecutor: cancelled residual P2 resting order "
+                        "(near-full tolerance)  asset={}  order_id={}  "
+                        "filled={:.4f}/{:.4f}  position_id={}",
+                        pos.asset, order_id, filled_size, pos.p2_shares, pos.position_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "BracketExecutor: could not cancel residual P2 resting order — "
+                        "orphan may remain  asset={}  order_id={}  error={}  position_id={}",
+                        pos.asset, order_id, exc, pos.position_id,
+                    )
             pos.p2_fill_price = avg_price
             pos.p2_actual_filled_shares = filled_size if filled_size > 0 else pos.p2_shares
             pos.p2_resting_order_id = ""

@@ -465,6 +465,7 @@ class CryptoDirectionConfig(BaseModel):
     execute_enabled: bool = False               # master switch — must be explicit
     phase2_enabled: bool = True                 # both phases run together by default
     max_concurrent_brackets: int = 1            # max open positions across all assets
+    max_entries_per_window: int = 1             # max Phase-1 entries per asset per window; >1 allows re-entry after BRACKET_COMPLETE
     # Adaptive Phase 1 sizing. `phase1_shares` is the target size on liquid
     # windows; if visible depth inside our cap is thinner, we can still trade
     # the exact marketable size as long as it stays above min_bracket_shares.
