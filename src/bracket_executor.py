@@ -382,13 +382,17 @@ class BracketExecutor:
         )
 
         # ── 2. Sweep: FAK at each bid level, accumulate fills ─────────────
+        # After a "no orders found" failure the snapshot price is stale —
+        # re-fetch the book so the next attempt targets a real bid instead of
+        # iterating through more phantom levels from the original snapshot.
         remaining   = shares
         total_filled = 0.0
         weighted_sum = 0.0   # sum(price * qty) for weighted average
+        attempt_idx  = 0
 
-        for attempt_price in attempt_prices:
-            if remaining <= dust_shares:
-                break
+        while attempt_idx < len(attempt_prices) and remaining > dust_shares:
+            attempt_price = attempt_prices[attempt_idx]
+            attempt_idx  += 1
             try:
                 result = await self._client.place_sell_order(
                     token_id=token_id,
@@ -427,6 +431,42 @@ class BracketExecutor:
                     "asset={}  price={:.4f}  error={}  position_id={}",
                     asset, attempt_price, exc, position_id,
                 )
+                # On "no orders found" the snapshot price is already consumed —
+                # re-fetch the book and rebuild remaining attempt prices from
+                # the current top bid downward so we skip phantom levels.
+                if self._is_fak_no_match_failure(str(exc)):
+                    try:
+                        fresh_ob = await self._get_orderbook_for_retry(token_id)
+                        if fresh_ob and getattr(fresh_ob, "bids", None):
+                            fresh_bids = sorted(
+                                fresh_ob.bids,
+                                key=lambda lv: float(lv.price),
+                                reverse=True,
+                            )
+                            seen: set[float] = set()
+                            fresh_prices: list[float] = []
+                            for lv in fresh_bids:
+                                p = round(float(lv.price), 2)
+                                if p > fallback_floor and p < attempt_price and p not in seen:
+                                    fresh_prices.append(p)
+                                    seen.add(p)
+                            if fresh_prices:
+                                # Replace remaining stale levels with live ones
+                                attempt_prices = fresh_prices
+                                attempt_idx    = 0
+                                logger.info(
+                                    "BracketExecutor: book sweep refreshed after stale bid  "
+                                    "asset={}  stale_price={:.4f}  new_top={:.4f}  "
+                                    "levels={}  position_id={}",
+                                    asset, attempt_price, fresh_prices[0],
+                                    len(fresh_prices), position_id,
+                                )
+                    except Exception as refresh_exc:
+                        logger.warning(
+                            "BracketExecutor: book sweep refresh failed  "
+                            "asset={}  error={}  position_id={}",
+                            asset, refresh_exc, position_id,
+                        )
 
         avg_price = round(weighted_sum / total_filled, 6) if total_filled > 0 else 0.0
         return total_filled, avg_price, remaining
