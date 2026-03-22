@@ -469,7 +469,8 @@ crypto_direction_profiles:
     window_duration_seconds: 900
     window_settle_seconds: 30
     time_gate_minutes: 2.0
-    entry_range_low: 0.55
+    entry_range_low: 0.60               # raised from 0.55: data shows 0.57-0.58 entries are 70-80% win rate
+                                        # vs 100% at 0.60+; filter out the noisier low-conviction signals
     entry_range_high: 0.65  # was 0.63 — widens band to 65c; captures strong-momentum windows where
                             # YES reaches 64-65c; Phase 2 margin check still gates unprofitable brackets;
                             # hard_exit_high_entry_price=0.64 tightens stop to 54c for these fills
@@ -542,11 +543,16 @@ crypto_direction_profiles:
     # ── Confirmation gate ─────────────────────────────────────────────────
     # Analysis of 14 crossback exits showed all fires within 49.5s of signal.
     # All winning trades had ≥6.4 mins remaining when signal fired.
-    # A 45s gate catches 12/14 crossback losses ($7.17) with zero winning-trade risk.
-    # A 60s gate catches 14/14 crossback losses ($8.99) — also zero risk.
-    # Using 45s as the default: saves $7.17, leaves 5.7+ mins for winners to run.
-    signal_confirmation_delay_seconds: 45.0
+    # 30s gate catches 10/14 crossback losses ($5.79) with zero winning-trade risk.
+    signal_confirmation_delay_seconds: 30.0
     signal_confirmation_min_minutes_remaining: 1.5  # skip if <1.5 mins left post-gate
+    # ── Immediate Phase 2 pre-placement ───────────────────────────────────
+    # Post resting GTC buy at profitable_y_ceiling immediately after P1 fills.
+    # P1 is still protected: crossback stop cancels resting order and exits P1
+    # if price drops > crossback_stop_buffer (5c) below entry.
+    # Hard exit at 0.50 remains the final backstop.
+    # If P2 never fills (opposite side stays above ceiling), order cancelled at close.
+    phase2_immediate_resting_enabled: true
     immediate_band_entry_enabled: false
     poll_interval_seconds: 0.25
     price_refresh_interval_seconds: 0.25

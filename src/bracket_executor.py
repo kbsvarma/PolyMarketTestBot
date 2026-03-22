@@ -148,6 +148,9 @@ class BracketPosition:
     # ── Tuning diagnostics ───────────────────────────────────────────────
     signal_minutes_remaining: float = 0.0   # minutes left in window when signal fired (entry filter calibration)
     p2_resting_posted:        bool  = False  # True if a GTC resting P2 order was ever successfully posted
+    p2_immediate_placement:   bool  = False  # True when resting order was placed immediately on P1 fill
+                                             # (vs normal breach-triggered placement).  Controls whether
+                                             # crossback stop also fires in PHASE2_PENDING state.
 
     # ── Outcome (filled at window close) ─────────────────────────────────
     outcome:        str   = ""    # "YES_WINS" | "NO_WINS" | "UNKNOWN"
@@ -1758,6 +1761,44 @@ class BracketExecutor:
             "window_close_ts": event.window_close_ts,
             "execution_mode": self.execution_mode,
         })
+
+        # ── Immediate Phase 2 pre-placement ──────────────────────────────
+        # When phase2_immediate_resting_enabled=True, post a GTC resting buy at
+        # the profitable_y_ceiling immediately after Phase 1 fills — instead of
+        # waiting for the arm/breach/reclaim sequence.
+        #
+        # P1 protection while resting order is live:
+        #   - Crossback stop fires if P1 drops crossback_stop_buffer below entry
+        #     → cancels resting P2, then sells P1 at current bid (early exit).
+        #   - Hard exit fires at hard_exit_stop_price as the final backstop.
+        #
+        # If P2 never fills (opposite side stays above the ceiling all window),
+        # the resting order is cancelled at window close and P1 settles normally.
+        if (
+            pos.phase == BracketPhase.PHASE1_FILLED
+            and self._cfg.phase2_enabled
+            and bool(getattr(self._cfg, "phase2_immediate_resting_enabled", False))
+            and not pos.hard_exit_reason
+            and pos.p2_token_id
+        ):
+            _p2_max_entry = float(getattr(self._cfg, "phase2_max_entry_price", 0.0) or 0.0)
+            _p2_entry_ok  = _p2_max_entry <= 0 or (pos.p1_fill_price or pos.p1_price) < _p2_max_entry
+            if _p2_entry_ok:
+                _x_cost     = pos.p1_fill_price or pos.p1_price
+                _min_locked = float(getattr(self._cfg, "phase2_min_locked_profit_per_share", 0.0) or 0.0)
+                _y_ceil     = max_profitable_opposite_price(
+                    _x_cost, min_net_margin=_min_locked, category="crypto price"
+                )
+                if _y_ceil > 0:
+                    logger.info(
+                        "BracketExecutor: immediate Phase 2 pre-placement  "
+                        "asset={}  x_cost={:.4f}  y_ceil={:.4f}  position_id={}",
+                        pos.asset, _x_cost, _y_ceil, pos.position_id,
+                    )
+                    await self._post_phase2_resting_order(pos, _y_ceil)
+                    if pos.phase == BracketPhase.PHASE2_PENDING:
+                        pos.p2_immediate_placement = True
+
         return True
 
     def _cache_signal_attempt_summary(
@@ -1857,8 +1898,20 @@ class BracketExecutor:
                 # Resting Phase 2 order is live: poll fill status each tick.
                 await self._poll_phase2_resting_order(pos)
                 if pos.phase == BracketPhase.PHASE2_PENDING:
-                    # Still pending — also check hard exit (stop hit cancels P2 and
-                    # falls through to a normal Phase 1 sell).
+                    # For immediately-placed pre-hedges: also run crossback and shallow
+                    # reversal stops so P1 is protected if the opposite side never
+                    # reaches the profitable ceiling before P1 reverses.
+                    # Both methods cancel the resting order before selling P1.
+                    if pos.p2_immediate_placement:
+                        await self._check_shallow_reversal_sell(
+                            pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid
+                        )
+                        if pos.phase == BracketPhase.PHASE2_PENDING:
+                            await self._check_crossback_stop(
+                                pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid
+                            )
+                if pos.phase == BracketPhase.PHASE2_PENDING:
+                    # Hard exit: stop hit cancels P2 and falls through to P1 sell.
                     await self._check_hard_exit(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
 
     # ── Hard exit — cut losses mid-window ────────────────────────────────
@@ -2506,11 +2559,20 @@ class BracketExecutor:
         This runs before _check_hard_exit so it fires at a better price.
         The hard exit remains as the backstop if this sell fails.
         """
-        if pos.phase != BracketPhase.PHASE1_FILLED:
+        # Also active when an immediately-placed resting P2 order is live
+        # (same guard as crossback stop — cancel resting order then sell P1).
+        _immediate_p2_pending = (
+            pos.phase == BracketPhase.PHASE2_PENDING
+            and pos.p2_immediate_placement
+            and bool(pos.p2_resting_order_id)
+        )
+        if pos.phase != BracketPhase.PHASE1_FILLED and not _immediate_p2_pending:
             return
         if pos.hard_exit_reason or pos.early_exit_partial_reason:
             return
-        # Only fires when armed (price moved our way) but NOT tightened (shallow move)
+        # Only fires when armed (price moved our way) but NOT tightened (shallow move).
+        # With immediate placement safe_opposite_price = 0, so this method won't fire
+        # for those positions (crossback handles them instead).
         if pos.safe_opposite_price <= 0:
             return
         if pos.phase2_tightened:
@@ -2536,6 +2598,12 @@ class BracketExecutor:
         if seconds_since_fill < effective_min_hold:
             if catastrophic_floor <= 0 or momentum_ask > catastrophic_floor:
                 return  # inside tiny grace — wait for confirmed reversal
+
+        # Cancel resting P2 order (if any) before selling P1.
+        if pos.p2_resting_order_id:
+            await self._cancel_resting_p2_and_reconcile(pos, "shallow_reversal")
+            if pos.phase == BracketPhase.BRACKET_COMPLETE:
+                return  # race: P2 filled just before cancel — bracket locked, skip exit
 
         sellable_bid = yes_bid if pos.momentum_side == "YES" else no_bid
         start_price = round(sellable_bid if sellable_bid > 0 else max(0.01, momentum_ask - 0.02), 2)
@@ -2650,11 +2718,20 @@ class BracketExecutor:
         This runs before _check_hard_exit so it fires at a better price.
         The hard exit remains as the backstop if this sell fails.
         """
-        if pos.phase != BracketPhase.PHASE1_FILLED:
+        # Also active when an immediately-placed resting P2 order is live:
+        # if P1 reverses before P2 fills, cancel the resting order and exit P1.
+        _immediate_p2_pending = (
+            pos.phase == BracketPhase.PHASE2_PENDING
+            and pos.p2_immediate_placement
+            and bool(pos.p2_resting_order_id)
+        )
+        if pos.phase != BracketPhase.PHASE1_FILLED and not _immediate_p2_pending:
             return
         if pos.hard_exit_reason or pos.early_exit_partial_reason:
             return
-        # Only fires when Phase 2 was NEVER armed
+        # Only fires when Phase 2 was NEVER armed (safe_opposite_price = 0).
+        # Immediate placement leaves safe_opposite_price = 0, so crossback
+        # continues to protect P1 even while the resting order is live.
         if pos.safe_opposite_price > 0:
             return
 
@@ -2684,6 +2761,14 @@ class BracketExecutor:
             # Inside tiny grace — only fire if price is catastrophically bad
             if catastrophic_floor <= 0 or momentum_ask > catastrophic_floor:
                 return  # price not catastrophic yet — wait for grace window to expire
+
+        # If an immediately-placed resting P2 order is live, cancel it before
+        # selling P1.  _cancel_resting_p2_and_reconcile sets pos.phase to either
+        # BRACKET_COMPLETE (race-fill) or PHASE1_FILLED (clean/partial cancel).
+        if pos.p2_resting_order_id:
+            await self._cancel_resting_p2_and_reconcile(pos, "crossback_stop")
+            if pos.phase == BracketPhase.BRACKET_COMPLETE:
+                return  # race: P2 filled just before cancel — bracket locked, skip exit
 
         sellable_bid = yes_bid if pos.momentum_side == "YES" else no_bid
         start_price = round(sellable_bid if sellable_bid > 0 else max(0.01, momentum_ask - 0.02), 2)

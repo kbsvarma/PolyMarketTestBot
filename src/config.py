@@ -562,6 +562,17 @@ class CryptoDirectionConfig(BaseModel):
     # If less than this many minutes remain when the gate elapses, skip.
     signal_confirmation_min_minutes_remaining: float = 1.0
 
+    # ── Immediate Phase 2 pre-placement ──────────────────────────────────
+    # When True, post a GTC resting buy for the opposite leg immediately after
+    # Phase 1 fills, at the profitable_y_ceiling price.  The bracket locks the
+    # moment the opposite side touches that level — no arm/breach/reclaim wait.
+    # Crossback stop and hard exit still protect P1 while the order rests.
+    # If P2 never fills (opposite side stays above ceiling), the resting order
+    # is cancelled at window close and P1 settles normally.
+    # "Eats into wins slightly": some large P1-only wins become bracket wins
+    # when the opposite side briefly dips to ceiling mid-window.
+    phase2_immediate_resting_enabled: bool = False
+
 
 class AppConfig(BaseModel):
     mode: Mode = Mode.RESEARCH
