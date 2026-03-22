@@ -1523,6 +1523,13 @@ class BracketExecutor:
 
                 entry_price = attempt_price
                 phase1_filled = True
+                # Use the actual fill size reported by the exchange — Polymarket
+                # may give price improvement (fill at a better price) which results
+                # in MORE shares than submitted.  If we don't capture this, we sell
+                # fewer shares than we hold and leave a residual on every exit.
+                actual_fill_size = self._reported_filled_size(fill_payload, shares)
+                if actual_fill_size > 1e-6:
+                    shares = actual_fill_size
                 break
             break
 
@@ -1706,7 +1713,12 @@ class BracketExecutor:
 
                 # Layer 4: Hard exit — existing last-resort stop (50c or final window).
                 await self._check_hard_exit(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
-                if pos.phase == BracketPhase.PHASE1_FILLED and self._cfg.phase2_enabled and not pos.hard_exit_reason and not pos.early_exit_partial_reason:
+                # phase2_max_entry_price: if set, skip Phase 2 for high-entry scalp trades.
+                # High entries (e.g. 0.62-0.65) have thin P2 margin; shallow reversal exits
+                # them quickly for a small profit without needing a bracket hedge.
+                _p2_max_entry = float(getattr(self._cfg, "phase2_max_entry_price", 0.0) or 0.0)
+                _p2_entry_ok  = _p2_max_entry <= 0 or (pos.p1_fill_price or pos.p1_price) < _p2_max_entry
+                if pos.phase == BracketPhase.PHASE1_FILLED and self._cfg.phase2_enabled and _p2_entry_ok and not pos.hard_exit_reason and not pos.early_exit_partial_reason:
                     await self._check_phase2(pos, yes_ask, no_ask)
 
             elif pos.phase == BracketPhase.PHASE2_PENDING and pos.p2_resting_order_id:
@@ -1894,6 +1906,36 @@ class BracketExecutor:
             include_emergency=hard_exit_in_progress,
             mark=mark,
         )
+        # Replace fixed ladder with live bid stack — same principle as _sweep_book_sell.
+        # Fixed ladders fail when bids sit between rungs (e.g. bids at 0.39 when ladder
+        # tries 0.40, 0.38 → both FAK fail).  Live bids guarantee we hit every real buyer.
+        # Falls back to fixed ladder silently if order book fetch fails.
+        try:
+            _ob = await self._get_orderbook_for_retry(pos.p1_token_id)
+            if _ob and _ob.bids:
+                _emergency_floor = float(
+                    getattr(self._cfg, "hard_exit_emergency_min_sell_price", 0.01) or 0.01
+                )
+                _seen: set[float] = set()
+                _live_prices: list[float] = []
+                for _lv in sorted(_ob.bids, key=lambda lv: float(lv.price), reverse=True):
+                    _p = round(float(_lv.price), 2)
+                    if _p >= _emergency_floor and _p not in _seen:
+                        _live_prices.append(_p)
+                        _seen.add(_p)
+                if _live_prices:
+                    attempt_prices = _live_prices
+                    logger.info(
+                        "BracketExecutor: hard exit using live bid stack  asset={}  "
+                        "top_bid={:.4f}  levels={}  position_id={}",
+                        pos.asset, _live_prices[0], len(_live_prices), pos.position_id,
+                    )
+        except Exception as _ob_exc:
+            logger.warning(
+                "BracketExecutor: hard exit order book fetch failed — using fixed ladder  "
+                "asset={}  error={}  position_id={}",
+                pos.asset, _ob_exc, pos.position_id,
+            )
         sell_price = attempt_prices[-1]
         logger.info(
             "BracketExecutor: ⚠ HARD EXIT triggered  "
@@ -2351,16 +2393,17 @@ class BracketExecutor:
         if momentum_ask > pos.peak_momentum_price - threshold:
             return  # reversal not confirmed yet
 
-        # Respect the same min-hold grace window as _check_hard_exit.
-        # Stale post-fill ticks can show a spike then a drop within 1 second;
-        # the grace window ensures we see confirmed price action.
+        # Shallow reversal uses its own short grace (same crossback_min_hold_seconds)
+        # — just enough to avoid the spike-then-drop noise right after a taker fill.
+        # Does NOT inherit hard_exit_min_hold_seconds (45s); a reversal must be
+        # acted on within seconds of being confirmed, not blocked for a full minute.
         seconds_since_fill = time.time() - (pos.p1_filled_at or pos.opened_at)
-        min_hold_secs = float(getattr(self._cfg, "hard_exit_min_hold_seconds", 0.0) or 0.0)
+        crossback_hold = float(getattr(self._cfg, "crossback_min_hold_seconds", 1.0) or 1.0)
+        effective_min_hold = max(0.5, crossback_hold)  # absolute floor: 0.5s (race condition safety only)
         catastrophic_floor = float(getattr(self._cfg, "hard_exit_min_hold_catastrophic_stop", 0.0) or 0.0)
-        effective_min_hold = max(3.0, min_hold_secs)
         if seconds_since_fill < effective_min_hold:
             if catastrophic_floor <= 0 or momentum_ask > catastrophic_floor:
-                return  # inside grace window — wait for confirmed reversal
+                return  # inside tiny grace — wait for confirmed reversal
 
         sellable_bid = yes_bid if pos.momentum_side == "YES" else no_bid
         start_price = round(sellable_bid if sellable_bid > 0 else max(0.01, momentum_ask - 0.02), 2)
@@ -2497,12 +2540,16 @@ class BracketExecutor:
         # stale post-fill bid prices can't fire the crossback within 1 second
         # of fill.  During the grace window we only allow selling if the price
         # has collapsed below the catastrophic floor.
+        # Crossback has its own SHORT grace — just enough to skip stale post-fill
+        # orderbook noise (~3s).  It intentionally does NOT inherit
+        # hard_exit_min_hold_seconds (which can be 45s to protect ordinary stops).
+        # A collapsing price must trigger crossback within seconds, not minutes.
         seconds_since_fill = time.time() - (pos.p1_filled_at or pos.opened_at)
-        min_hold_secs = float(getattr(self._cfg, "hard_exit_min_hold_seconds", 0.0) or 0.0)
+        crossback_hold = float(getattr(self._cfg, "crossback_min_hold_seconds", 1.0) or 1.0)
+        effective_min_hold = max(0.5, crossback_hold)  # absolute floor: 0.5s (race condition safety only)
         catastrophic_floor = float(getattr(self._cfg, "hard_exit_min_hold_catastrophic_stop", 0.0) or 0.0)
-        effective_min_hold = max(3.0, min_hold_secs)  # always at least 3s for orderbook noise
         if seconds_since_fill < effective_min_hold:
-            # Inside grace window — only fire if price is catastrophically bad
+            # Inside tiny grace — only fire if price is catastrophically bad
             if catastrophic_floor <= 0 or momentum_ask > catastrophic_floor:
                 return  # price not catastrophic yet — wait for grace window to expire
 

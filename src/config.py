@@ -508,6 +508,7 @@ class CryptoDirectionConfig(BaseModel):
     # price recovers, eliminating the tick-timing gap that caused FOK misses.
     # Cancelled automatically on hard exit or window close.
     phase2_resting_limit_enabled: bool = False
+    phase2_max_entry_price: float = 0.0  # if >0, skip Phase 2 for entries at or above this price (scalp mode)
     # Entry filter — refuse Phase 1 when Phase 2 is historically unlikely to arm.
     # Based on signal data: lag model arms 17% vs continuation 45%; large gaps
     # (>0.025) arm 0% of the time; <7 minutes leaves too little Phase 2 runway.
@@ -543,6 +544,10 @@ class CryptoDirectionConfig(BaseModel):
     # ── Early exit layers ────────────────────────────────────────────────────
     shallow_reversal_drop_threshold: float = 0.02  # cents drop from peak to trigger reversal sell (Layer 1)
     crossback_stop_buffer: float = 0.05            # cents below entry to trigger crossback stop (Layer 3)
+    # Crossback gets its own short grace (default 3s) — just enough to skip
+    # post-fill orderbook noise.  Does NOT inherit hard_exit_min_hold_seconds
+    # (which can be 45s) — the crossback must fire quickly when price collapses.
+    crossback_min_hold_seconds: float = 3.0        # grace period before crossback can fire (seconds)
 
 
 class AppConfig(BaseModel):

@@ -323,7 +323,7 @@ crypto_direction:
   hard_exit_fallback_step_cents: 0.02    # if 50c is gone, step down in controlled 2c increments instead of sitting through settlement
   hard_exit_min_sell_price: 0.40         # floor for controlled stop ladder; below this we accept that the book is effectively gone
   hard_exit_emergency_min_sell_price: 0.40  # never chase below the controlled stop floor; stability over desperate liquidation
-  hard_exit_retry_cooldown_seconds: 2.0  # if a stop order misses, retry instead of giving up forever
+  hard_exit_retry_cooldown_seconds: 0.5  # retry after 0.5s — 2s was leaving 8 ticks of dead time while price fell
   hard_exit_dust_shares: 0.25            # treat tiny post-exit leftovers as dust so we stop looping after a real fill
   hard_exit_final_seconds: 30        # also sell in last 30s if mark < entry price
 
@@ -337,8 +337,8 @@ crypto_direction:
 # ---------------------------------------------------------------------------
 crypto_direction_profiles:
   polymarket_btc_5m:
-    report_shares: 5.0
-    phase1_shares: 5.0
+    report_shares: 1.0              # test mode: 1 share per trade to validate behaviour safely
+    phase1_shares: 1.0              # test mode: 1 share per trade
     venue: "polymarket"
     instance_name: "polymarket_btc_5m"
     btc:
@@ -351,9 +351,9 @@ crypto_direction_profiles:
     window_settle_seconds: 15
     time_gate_minutes: 1.0
     entry_range_low: 0.55
-    entry_range_high: 0.61
-    entry_core_range_high: 0.60
-    stretch_entry_range_high: 0.61
+    entry_range_high: 0.65              # widened: 0.62-0.65 = scalp mode (P2 disabled, shallow reversal exit)
+    entry_core_range_high: 0.61         # 0.55-0.61 = full bracket mode with P2
+    stretch_entry_range_high: 0.65
     stretch_min_asset_move_pct: 0.00025
     stretch_min_chop_score: 0.66
     stretch_min_lag_gap: 0.03
@@ -378,10 +378,19 @@ crypto_direction_profiles:
     phase1_follow_taker_retry_to_strategy_cap: false
     phase1_skip_depth_precheck: true       # Fix1: skip orderbook pre-check on attempt 0; submit FOK directly to save ~100-300ms latency
     phase1_lag_retry_multiplier: 0.5       # Fix2: on retry, chase up to signal_price + lag_gap*0.5 (capped at entry_range_high)
-    hard_exit_emergency_min_sell_price: 0.40
+    # Exit guardrails — aligned with 15m fixes; all three exit paths use live bid stack
+    hard_exit_min_sell_price: 0.10         # override base 0.40 — allow selling down to 10c
+    hard_exit_emergency_min_sell_price: 0.01  # was 0.40 — fix: allow full sweep to 1c floor
+    hard_exit_market_through_cents: 0.02   # enable mark-anchored floor for live bid sweep
+    hard_exit_min_hold_seconds: 5          # short grace for 5m (no 45s delay like old 15m bug)
+    hard_exit_min_hold_catastrophic_stop: 0.35
+    crossback_stop_buffer: 0.04            # 4c buffer (vs 5c on 15m) — tighter for shorter window
+    shallow_reversal_drop_threshold: 0.02  # same as 15m
+    # Tiered P2 strategy: bracket mode for 0.55-0.61 entries, scalp mode for 0.62-0.65
+    phase2_max_entry_price: 0.62           # entries >= 0.62 skip P2 — shallow reversal exits for tiny profit
     hard_exit_dust_shares: 0.25
     immediate_band_entry_enabled: false
-    poll_interval_seconds: 0.5
+    poll_interval_seconds: 0.25            # match 15m polling cadence for fast exit detection
     price_refresh_interval_seconds: 0.5
     signal_event_log_path: "logs/crypto_signal_events_pm_btc_5m.jsonl"
     evaluation_log_path: "logs/crypto_signal_evaluations_pm_btc_5m.jsonl"
@@ -522,6 +531,8 @@ crypto_direction_profiles:
     # hard_exit_min_hold_catastrophic_stop=0.35 still fires if price genuinely collapses.
     hard_exit_min_hold_seconds: 45        # grace period after Phase-1 fill before ordinary stop fires
     hard_exit_min_hold_catastrophic_stop: 0.35  # emergency floor during grace period
+    crossback_min_hold_seconds: 1.0       # crossback/shallow-reversal grace: 1s to skip the single post-fill tick
+                                          # (does NOT inherit hard_exit_min_hold_seconds=45 — must react fast)
     immediate_band_entry_enabled: false
     poll_interval_seconds: 0.25
     price_refresh_interval_seconds: 0.25
