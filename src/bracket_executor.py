@@ -308,6 +308,129 @@ class BracketExecutor:
 
         return False, 0.0, last_payload
 
+    async def _sweep_book_sell(
+        self,
+        *,
+        token_id: str,
+        shares: float,
+        position_id: str,
+        asset: str,
+        client_order_id_prefix: str,
+        dust_shares: float = 0.5,
+        fallback_floor: float = 0.01,
+    ) -> tuple[float, float, float]:
+        """
+        Sweep the live bid stack and sell `shares` using FAK orders at each
+        bid level, stepping down until all shares are filled or the book is
+        exhausted.
+
+        Returns (total_filled, weighted_avg_price, remaining_shares).
+
+        Strategy:
+          1. Fetch the order book once — one API call, not N.
+          2. Build attempt prices from actual bid levels (highest→lowest),
+             so we only try prices where real buyers exist.
+          3. At each level place a FAK for the remaining quantity.  Partial
+             fills are accepted and accumulated; we keep stepping until
+             remaining ≤ dust_shares.
+          4. If the order book fetch fails, fall back to a fixed 2¢ ladder
+             starting at (best_bid - 2¢) down to fallback_floor.
+
+        This is strictly better than a fixed-price FOK ladder because:
+          - We never waste a round-trip at a price with no bids.
+          - Partial liquidity at each level is captured instead of skipped.
+          - At 100 shares this prevents a single FOK from skipping all
+            mid-book liquidity and filling at the bottom of the book.
+        """
+        # ── 1. Fetch order book and build bid-level attempt prices ────────
+        attempt_prices: list[float] = []
+        try:
+            orderbook = await self._get_orderbook_for_retry(token_id)
+            if orderbook is not None:
+                bids = sorted(
+                    getattr(orderbook, "bids", []) or [],
+                    key=lambda lv: float(lv.price),
+                    reverse=True,
+                )
+                seen_prices: set[float] = set()
+                for lv in bids:
+                    p = round(float(lv.price), 2)
+                    if p > 0.01 and p not in seen_prices:
+                        attempt_prices.append(p)
+                        seen_prices.add(p)
+        except Exception as exc:
+            logger.warning(
+                "BracketExecutor: book sweep — order book fetch failed, "
+                "using fixed ladder  asset={}  error={}  position_id={}",
+                asset, exc, position_id,
+            )
+
+        if not attempt_prices:
+            # Fallback: fixed 2¢ ladder 15¢ wide (original behaviour)
+            p = round(fallback_floor + 0.15, 2)
+            floor = round(max(0.01, fallback_floor), 2)
+            while p >= floor - 1e-9:
+                attempt_prices.append(round(p, 2))
+                p = round(p - 0.02, 2)
+
+        logger.info(
+            "BracketExecutor: book sweep sell  asset={}  shares={:.3f}  "
+            "bid_levels={}  top_bid={:.4f}  position_id={}",
+            asset, shares, len(attempt_prices),
+            attempt_prices[0] if attempt_prices else 0.0,
+            position_id,
+        )
+
+        # ── 2. Sweep: FAK at each bid level, accumulate fills ─────────────
+        remaining   = shares
+        total_filled = 0.0
+        weighted_sum = 0.0   # sum(price * qty) for weighted average
+
+        for attempt_price in attempt_prices:
+            if remaining <= dust_shares:
+                break
+            try:
+                result = await self._client.place_sell_order(
+                    token_id=token_id,
+                    price=attempt_price,
+                    size=remaining,
+                    entry_style="FOLLOW_TAKER_PARTIAL",
+                    client_order_id=f"{client_order_id_prefix}-{round(attempt_price*100):04d}",
+                )
+                if not result:
+                    continue
+                order_id = str(result.get("exchange_order_id") or "")
+                filled_ok, confirmed_price, fill_payload = await self._confirm_follow_taker_fill(
+                    order_result=result,
+                    order_id=order_id,
+                    expected_size=remaining,
+                    fallback_price=attempt_price,
+                    allow_partial=True,
+                )
+                if not filled_ok:
+                    continue
+                filled_here = self._reported_filled_size(fill_payload, remaining)
+                if filled_here <= 0:
+                    continue
+                price_here = confirmed_price or attempt_price
+                total_filled  += filled_here
+                weighted_sum  += price_here * filled_here
+                remaining      = round(max(0.0, remaining - filled_here), 6)
+                logger.info(
+                    "BracketExecutor: book sweep — filled {:.3f} @ {:.4f}  "
+                    "remaining={:.3f}  asset={}  position_id={}",
+                    filled_here, price_here, remaining, asset, position_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "BracketExecutor: book sweep attempt failed  "
+                    "asset={}  price={:.4f}  error={}  position_id={}",
+                    asset, attempt_price, exc, position_id,
+                )
+
+        avg_price = round(weighted_sum / total_filled, 6) if total_filled > 0 else 0.0
+        return total_filled, avg_price, remaining
+
     async def _get_orderbook_for_retry(self, token_id: str):
         getter = getattr(self._client, "get_orderbook", None)
         if callable(getter):
@@ -2239,17 +2362,8 @@ class BracketExecutor:
             if catastrophic_floor <= 0 or momentum_ask > catastrophic_floor:
                 return  # inside grace window — wait for confirmed reversal
 
-        # Sell at bid, walk down to capture real buyers in thin/crashing books
         sellable_bid = yes_bid if pos.momentum_side == "YES" else no_bid
         start_price = round(sellable_bid if sellable_bid > 0 else max(0.01, momentum_ask - 0.02), 2)
-        sr_floor = round(max(0.01, start_price - 0.15), 2)
-        attempt_prices: list[float] = []
-        p = start_price
-        while p >= sr_floor - 1e-9:
-            attempt_prices.append(round(p, 2))
-            p = round(p - 0.02, 2)
-        if not attempt_prices:
-            attempt_prices = [start_price]
 
         entry = pos.p1_fill_price or pos.p1_price
         logger.info(
@@ -2260,8 +2374,6 @@ class BracketExecutor:
         )
 
         # Lightweight sell-readiness: refresh token allowance before attempting.
-        # A stale allowance is the most common silent failure mode for FOK sells.
-        # We warn and continue on failure — hard exit is still the backstop.
         ensure_allowance = getattr(self._client, "ensure_token_sell_allowance", None)
         if callable(ensure_allowance):
             try:
@@ -2273,46 +2385,21 @@ class BracketExecutor:
                     pos.asset, pos.p1_token_id, exc, pos.position_id,
                 )
 
-        fill_price: float | None = None
-        fill_payload: dict[str, Any] = {}
-        for attempt_price in attempt_prices:
-            try:
-                result = await self._client.place_sell_order(
-                    token_id=pos.p1_token_id,
-                    price=attempt_price,
-                    size=pos.p1_shares,
-                    entry_style="FOLLOW_TAKER_PARTIAL",
-                    client_order_id=f"{pos.position_id}-shallow-rev-sell",
-                )
-                if not result:
-                    continue
-                order_id = str(result.get("exchange_order_id") or "")
-                filled, confirmed_price, fill_payload = await self._confirm_follow_taker_fill(
-                    order_result=result,
-                    order_id=order_id,
-                    expected_size=pos.p1_shares,
-                    fallback_price=attempt_price,
-                    allow_partial=True,
-                )
-                if filled:
-                    fill_price = confirmed_price or attempt_price
-                    break
-                logger.warning(
-                    "BracketExecutor: shallow reversal fill NOT confirmed — "
-                    "hard exit remains as backstop  asset={}  price={:.4f}  position_id={}",
-                    pos.asset, attempt_price, pos.position_id,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "BracketExecutor: shallow reversal sell attempt failed  "
-                    "asset={}  price={:.4f}  error={}  position_id={}",
-                    pos.asset, attempt_price, exc, pos.position_id,
-                )
+        dust_shares = float(getattr(self._cfg, "hard_exit_dust_shares", 0.5))
 
-        if fill_price is not None:
-            filled_shares = self._reported_filled_size(fill_payload, pos.p1_shares)
-            remaining_shares = round(max(0.0, pos.p1_shares - filled_shares), 6)
-            dust_shares = float(getattr(self._cfg, "hard_exit_dust_shares", 0.5))
+        # Sweep the live bid stack — same approach as crossback stop.
+        filled_shares, fill_price_avg, remaining_shares = await self._sweep_book_sell(
+            token_id=pos.p1_token_id,
+            shares=pos.p1_shares,
+            position_id=pos.position_id,
+            asset=pos.asset,
+            client_order_id_prefix=f"{pos.position_id}-sr",
+            dust_shares=dust_shares,
+            fallback_floor=round(max(0.01, start_price - 0.15), 2),
+        )
+
+        if filled_shares > 0:
+            fill_price = fill_price_avg
             entry_cost = entry * (1.0 + taker_fee(entry, category="crypto price"))
             exit_proceeds = fill_price * (1.0 - taker_fee(fill_price, category="crypto price"))
             pnl = round((exit_proceeds - entry_cost) * filled_shares, 4)
@@ -2422,16 +2509,6 @@ class BracketExecutor:
         sellable_bid = yes_bid if pos.momentum_side == "YES" else no_bid
         start_price = round(sellable_bid if sellable_bid > 0 else max(0.01, momentum_ask - 0.02), 2)
         # Extended ladder — old 3-price [start, -1c, -2c] stopped at 0.40 while
-        # actual bid was at 0.26–0.37. Chase 15c below start to find real buyers.
-        cb_floor = round(max(0.01, start_price - 0.15), 2)
-        attempt_prices: list[float] = []
-        p = start_price
-        while p >= cb_floor - 1e-9:
-            attempt_prices.append(round(p, 2))
-            p = round(p - 0.02, 2)
-        if not attempt_prices:
-            attempt_prices = [start_price]
-
         logger.info(
             "BracketExecutor: ▶ Crossback stop (never armed)  asset={}  entry={:.4f}  "
             "now={:.4f}  buffer={:.4f}  start_price={:.4f}  position_id={}",
@@ -2439,8 +2516,6 @@ class BracketExecutor:
         )
 
         # Lightweight sell-readiness: refresh token allowance before attempting.
-        # A stale allowance is the most common silent failure mode for FOK sells.
-        # We warn and continue on failure — hard exit is still the backstop.
         ensure_allowance = getattr(self._client, "ensure_token_sell_allowance", None)
         if callable(ensure_allowance):
             try:
@@ -2452,46 +2527,24 @@ class BracketExecutor:
                     pos.asset, pos.p1_token_id, exc, pos.position_id,
                 )
 
-        fill_price: float | None = None
-        fill_payload: dict[str, Any] = {}
-        for attempt_price in attempt_prices:
-            try:
-                result = await self._client.place_sell_order(
-                    token_id=pos.p1_token_id,
-                    price=attempt_price,
-                    size=pos.p1_shares,
-                    entry_style="FOLLOW_TAKER_PARTIAL",
-                    client_order_id=f"{pos.position_id}-crossback-stop",
-                )
-                if not result:
-                    continue
-                order_id = str(result.get("exchange_order_id") or "")
-                filled, confirmed_price, fill_payload = await self._confirm_follow_taker_fill(
-                    order_result=result,
-                    order_id=order_id,
-                    expected_size=pos.p1_shares,
-                    fallback_price=attempt_price,
-                    allow_partial=True,
-                )
-                if filled:
-                    fill_price = confirmed_price or attempt_price
-                    break
-                logger.warning(
-                    "BracketExecutor: crossback stop fill NOT confirmed — "
-                    "hard exit remains as backstop  asset={}  price={:.4f}  position_id={}",
-                    pos.asset, attempt_price, pos.position_id,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "BracketExecutor: crossback stop attempt failed  "
-                    "asset={}  price={:.4f}  error={}  position_id={}",
-                    pos.asset, attempt_price, exc, pos.position_id,
-                )
+        dust_shares = float(getattr(self._cfg, "hard_exit_dust_shares", 0.5))
 
-        if fill_price is not None:
-            filled_shares = self._reported_filled_size(fill_payload, pos.p1_shares)
-            remaining_shares = round(max(0.0, pos.p1_shares - filled_shares), 6)
-            dust_shares = float(getattr(self._cfg, "hard_exit_dust_shares", 0.5))
+        # Sweep the live bid stack — one order book fetch, FAK at each bid level,
+        # accumulating fills across levels.  Strictly better than a fixed FOK
+        # ladder: we never waste a round-trip at a price with no bids, and partial
+        # liquidity at each level is captured rather than skipped.
+        filled_shares, fill_price_avg, remaining_shares = await self._sweep_book_sell(
+            token_id=pos.p1_token_id,
+            shares=pos.p1_shares,
+            position_id=pos.position_id,
+            asset=pos.asset,
+            client_order_id_prefix=f"{pos.position_id}-cb",
+            dust_shares=dust_shares,
+            fallback_floor=round(max(0.01, start_price - 0.15), 2),
+        )
+
+        if filled_shares > 0:
+            fill_price = fill_price_avg
             entry_cost = entry * (1.0 + taker_fee(entry, category="crypto price"))
             exit_proceeds = fill_price * (1.0 - taker_fee(fill_price, category="crypto price"))
             pnl = round((exit_proceeds - entry_cost) * filled_shares, 4)
