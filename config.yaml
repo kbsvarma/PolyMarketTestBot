@@ -390,9 +390,11 @@ crypto_direction_profiles:
     # Tiered P2 strategy: bracket mode for 0.55-0.61 entries, scalp mode for 0.62-0.65
     phase2_max_entry_price: 0.62           # entries >= 0.62 skip P2 — shallow reversal exits for tiny profit
     # ── Confirmation gate ─────────────────────────────────────────────────
-    # 5m analysis: 10s gate catches the fastest wrong-direction moves;
-    # 15s saves $1.14 (2 trades). Using 10s — conservative, preserves window.
-    signal_confirmation_delay_seconds: 10.0
+    # Data analysis of 27 never-armed losing positions:
+    # 10s catches 16/25 ($14.69 saved), 30s catches 23/25 ($26.61 saved).
+    # 30s blocks zero of 29 armed positions (tightest armed has 106s remaining).
+    # 45s adds only $1.09 more. 30s is the optimal breakpoint.
+    signal_confirmation_delay_seconds: 30.0
     signal_confirmation_min_minutes_remaining: 1.0  # skip if <1 min left post-gate
     hard_exit_dust_shares: 0.25
     immediate_band_entry_enabled: false
