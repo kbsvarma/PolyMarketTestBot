@@ -543,8 +543,9 @@ crypto_direction_profiles:
     # ── Confirmation gate ─────────────────────────────────────────────────
     # Analysis of 14 crossback exits showed all fires within 49.5s of signal.
     # All winning trades had ≥6.4 mins remaining when signal fired.
-    # 30s gate catches 10/14 crossback losses ($5.79) with zero winning-trade risk.
-    signal_confirmation_delay_seconds: 30.0
+    # 45s gate catches 12/14 crossback losses ($7.17) with zero winning-trade risk.
+    # (30s only catches 10/14 = $5.79; 60s catches all 14/14 but cuts 1 min of window)
+    signal_confirmation_delay_seconds: 45.0
     signal_confirmation_min_minutes_remaining: 1.5  # skip if <1.5 mins left post-gate
     # ── Immediate Phase 2 pre-placement ───────────────────────────────────
     # Post resting GTC buy at profitable_y_ceiling immediately after P1 fills.
