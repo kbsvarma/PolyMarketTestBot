@@ -547,13 +547,6 @@ crypto_direction_profiles:
     # (30s only catches 10/14 = $5.79; 60s catches all 14/14 but cuts 1 min of window)
     signal_confirmation_delay_seconds: 45.0
     signal_confirmation_min_minutes_remaining: 1.5  # skip if <1.5 mins left post-gate
-    # ── Immediate Phase 2 pre-placement ───────────────────────────────────
-    # Post resting GTC buy at profitable_y_ceiling immediately after P1 fills.
-    # P1 is still protected: crossback stop cancels resting order and exits P1
-    # if price drops > crossback_stop_buffer (5c) below entry.
-    # Hard exit at 0.50 remains the final backstop.
-    # If P2 never fills (opposite side stays above ceiling), order cancelled at close.
-    phase2_immediate_resting_enabled: true
     immediate_band_entry_enabled: false
     poll_interval_seconds: 0.25
     price_refresh_interval_seconds: 0.25
