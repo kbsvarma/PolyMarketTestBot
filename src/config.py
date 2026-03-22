@@ -549,6 +549,19 @@ class CryptoDirectionConfig(BaseModel):
     # (which can be 45s) — the crossback must fire quickly when price collapses.
     crossback_min_hold_seconds: float = 3.0        # grace period before crossback can fire (seconds)
 
+    # ── Confirmation gate (signal delay before Phase 1) ───────────────────
+    # After the signal fires, sleep this many seconds before placing Phase 1.
+    # At T+delay we re-fetch the live momentum-token ask and validate it is
+    # still within [entry_range_low, entry_range_high].  If price has reversed
+    # (fallen below entry_range_low) or run too far (above entry_range_high)
+    # the trade is skipped entirely — CONFIRMATION_GATE_PRICE_MISS.
+    # 0.0 = disabled (place immediately on signal, legacy behaviour).
+    # Recommended: 45s for 15m windows, 10s for 5m windows.
+    signal_confirmation_delay_seconds: float = 0.0
+    # Minimum window time remaining AFTER the gate sleep before we still enter.
+    # If less than this many minutes remain when the gate elapses, skip.
+    signal_confirmation_min_minutes_remaining: float = 1.0
+
 
 class AppConfig(BaseModel):
     mode: Mode = Mode.RESEARCH

@@ -385,9 +385,15 @@ crypto_direction_profiles:
     hard_exit_min_hold_seconds: 5          # short grace for 5m (no 45s delay like old 15m bug)
     hard_exit_min_hold_catastrophic_stop: 0.35
     crossback_stop_buffer: 0.04            # 4c buffer (vs 5c on 15m) — tighter for shorter window
+    crossback_min_hold_seconds: 1.0        # same short grace as 15m — react fast to reversals
     shallow_reversal_drop_threshold: 0.02  # same as 15m
     # Tiered P2 strategy: bracket mode for 0.55-0.61 entries, scalp mode for 0.62-0.65
     phase2_max_entry_price: 0.62           # entries >= 0.62 skip P2 — shallow reversal exits for tiny profit
+    # ── Confirmation gate ─────────────────────────────────────────────────
+    # 5m analysis: 10s gate catches the fastest wrong-direction moves;
+    # 15s saves $1.14 (2 trades). Using 10s — conservative, preserves window.
+    signal_confirmation_delay_seconds: 10.0
+    signal_confirmation_min_minutes_remaining: 1.0  # skip if <1 min left post-gate
     hard_exit_dust_shares: 0.25
     immediate_band_entry_enabled: false
     poll_interval_seconds: 0.25            # match 15m polling cadence for fast exit detection
@@ -533,6 +539,14 @@ crypto_direction_profiles:
     hard_exit_min_hold_catastrophic_stop: 0.35  # emergency floor during grace period
     crossback_min_hold_seconds: 1.0       # crossback/shallow-reversal grace: 1s to skip the single post-fill tick
                                           # (does NOT inherit hard_exit_min_hold_seconds=45 — must react fast)
+    # ── Confirmation gate ─────────────────────────────────────────────────
+    # Analysis of 14 crossback exits showed all fires within 49.5s of signal.
+    # All winning trades had ≥6.4 mins remaining when signal fired.
+    # A 45s gate catches 12/14 crossback losses ($7.17) with zero winning-trade risk.
+    # A 60s gate catches 14/14 crossback losses ($8.99) — also zero risk.
+    # Using 45s as the default: saves $7.17, leaves 5.7+ mins for winners to run.
+    signal_confirmation_delay_seconds: 45.0
+    signal_confirmation_min_minutes_remaining: 1.5  # skip if <1.5 mins left post-gate
     immediate_band_entry_enabled: false
     poll_interval_seconds: 0.25
     price_refresh_interval_seconds: 0.25

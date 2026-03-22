@@ -1141,8 +1141,100 @@ class BracketExecutor:
         # ── Latency tracking: stamp when signal enters the executor ─────
         signal_enter_ts = time.time()
 
+        # ── Confirmation gate: optional delay + price re-validation ──────
+        # After the signal fires we sleep signal_confirmation_delay_seconds,
+        # then re-fetch the live ask for the momentum token.  If the price has
+        # reversed (below entry_range_low) or run too far (above entry_range_high)
+        # we skip the trade entirely — this is the primary defence against the
+        # "buy then immediate crossback" loss pattern seen in 15m windows.
+        _gate_delay = float(getattr(self._cfg, "signal_confirmation_delay_seconds", 0.0) or 0.0)
+        _confirmed_signal_price: float = 0.0   # set by gate; 0 = use event price
+        if _gate_delay > 0.0:
+            logger.info(
+                "BracketExecutor: confirmation gate — sleeping {:.0f}s before Phase 1  "
+                "asset={} side={} original_price={:.4f} window_close_in={:.0f}s",
+                _gate_delay, event.asset, event.momentum_side,
+                event.momentum_price, event.window_close_ts - time.time(),
+            )
+            await asyncio.sleep(_gate_delay)
+
+            # Check minimum window time remaining after the gate
+            _secs_post_gate = event.window_close_ts - time.time()
+            _gate_min_mins  = float(getattr(self._cfg, "signal_confirmation_min_minutes_remaining", 1.0) or 1.0)
+            if _secs_post_gate < _gate_min_mins * 60:
+                logger.info(
+                    "BracketExecutor: confirmation gate — SKIP (window time expired)  "
+                    "asset={} secs_remaining={:.0f} min_required={:.0f}s",
+                    event.asset, _secs_post_gate, _gate_min_mins * 60,
+                )
+                self._filter_stats["GATE_LOW_TIME"] = self._filter_stats.get("GATE_LOW_TIME", 0) + 1
+                self._audit({
+                    "type": "SIGNAL_FILTERED",
+                    "asset": event.asset,
+                    "event_id": event.event_id,
+                    "reason": "CONFIRMATION_GATE_LOW_TIME",
+                    "gate_delay_seconds": _gate_delay,
+                    "secs_remaining": round(_secs_post_gate, 1),
+                })
+                return False
+
+            # Re-fetch live momentum-token ask and validate it is still in range
+            _gate_entry_low  = float(getattr(self._cfg, "entry_range_low",  0.50) or 0.50)
+            _gate_entry_high = float(getattr(self._cfg, "entry_range_high", 0.99) or 0.99)
+            try:
+                _gate_ctx  = await self._phase1_retry_context(
+                    token_id=momentum_token_id,
+                    limit_price=event.momentum_price,
+                    shares=max(round(self._cfg.phase1_shares, 3), self._cfg.min_bracket_shares),
+                )
+                _gate_ask = float(_gate_ctx.get("best_ask") or 0.0)
+                if _gate_ask > 0:
+                    if _gate_ask < _gate_entry_low or _gate_ask > _gate_entry_high:
+                        logger.info(
+                            "BracketExecutor: confirmation gate — SKIP (price out of range)  "
+                            "asset={} side={} original={:.4f} gate_ask={:.4f} "
+                            "range=[{:.4f}, {:.4f}]",
+                            event.asset, event.momentum_side,
+                            event.momentum_price, _gate_ask,
+                            _gate_entry_low, _gate_entry_high,
+                        )
+                        self._filter_stats["GATE_PRICE_MISS"] = self._filter_stats.get("GATE_PRICE_MISS", 0) + 1
+                        self._audit({
+                            "type": "SIGNAL_FILTERED",
+                            "asset": event.asset,
+                            "event_id": event.event_id,
+                            "reason": "CONFIRMATION_GATE_PRICE_MISS",
+                            "original_price": round(event.momentum_price, 4),
+                            "gate_ask":        round(_gate_ask, 4),
+                            "entry_range_low":  _gate_entry_low,
+                            "entry_range_high": _gate_entry_high,
+                            "gate_delay_seconds": _gate_delay,
+                        })
+                        return False
+                    # Gate passed — use the freshly-confirmed ask as signal_price
+                    # so entry_price is anchored to current market, not the stale event price.
+                    _confirmed_signal_price = _gate_ask
+                    logger.info(
+                        "BracketExecutor: confirmation gate — PASSED  "
+                        "asset={} side={} original_price={:.4f} confirmed_ask={:.4f}",
+                        event.asset, event.momentum_side,
+                        event.momentum_price, _gate_ask,
+                    )
+                else:
+                    logger.warning(
+                        "BracketExecutor: confirmation gate — ask fetch returned 0, "
+                        "proceeding with original price  asset={}",
+                        event.asset,
+                    )
+            except Exception as _gate_exc:
+                logger.warning(
+                    "BracketExecutor: confirmation gate price fetch failed — "
+                    "proceeding with original price  asset={} exc={}",
+                    event.asset, _gate_exc,
+                )
+
         # ── Size: fixed share count for parity with the observer report ──
-        signal_price = round(event.momentum_price, 4)
+        signal_price = round(_confirmed_signal_price or event.momentum_price, 4)
         target_shares = max(
             round(self._cfg.phase1_shares, 3),
             self._cfg.min_bracket_shares,
