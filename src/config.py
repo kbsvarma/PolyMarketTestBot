@@ -472,6 +472,16 @@ class CryptoDirectionConfig(BaseModel):
     # Phase 2 mirrors the actual Phase 1 filled shares so the bracket remains
     # symmetric.
     phase1_shares: float = 10.0
+    # Tiered sizing by lag_gap confidence.
+    # 0.0 = disabled for that tier (falls back to phase1_shares / min_bracket_shares).
+    phase1_shares_strong: float = 0.0           # shares when lag_gap >= phase1_size_tier_strong_lag
+    phase1_shares_weak: float = 0.0             # shares when lag_gap <  phase1_size_tier_weak_lag
+    phase1_size_tier_strong_lag: float = -0.05  # threshold: lag >= this → strong (15 shares)
+    phase1_size_tier_weak_lag: float = -0.10    # threshold: lag <  this → weak  (5 shares)
+    # BTC short-term momentum direction filter.
+    # Blocks entry when recent BTC spot trend contradicts signal direction.
+    btc_trend_filter_enabled: bool = True
+    btc_trend_filter_lookback_seconds: float = 60.0
     min_bracket_shares: float = 5.0             # minimum executable shares for Phase 1
     # FOLLOW_TAKER (FOK) for both phases — immediate fill, locks bracket in real-time
     # after the safe-y reclaim condition has been satisfied.
@@ -508,6 +518,8 @@ class CryptoDirectionConfig(BaseModel):
     # price recovers, eliminating the tick-timing gap that caused FOK misses.
     # Cancelled automatically on hard exit or window close.
     phase2_resting_limit_enabled: bool = False
+    phase2_peak_reversal_mode: bool = False   # OG design: buy opposite only on confirmed reversal from peak
+    phase2_peak_reversal_cents: float = 0.03  # buy when momentum falls this many cents from its peak (e.g. YES 0.72→0.69)
     phase2_max_entry_price: float = 0.0  # if >0, skip Phase 2 for entries at or above this price (scalp mode)
     # Entry filter — refuse Phase 1 when Phase 2 is historically unlikely to arm.
     # Based on signal data: lag model arms 17% vs continuation 45%; large gaps
@@ -517,6 +529,7 @@ class CryptoDirectionConfig(BaseModel):
     entry_filter_skip_lag_model: bool = True        # skip entry_model="lag" signals (17% arm rate)
     entry_filter_max_gap_to_ceiling: float = 0.025  # skip if opposite_price - profitable_ceiling > N
     entry_filter_min_minutes_remaining: float = 7.0 # skip if < N minutes left in the window
+    entry_filter_check_ema_trend: bool = True       # block entries where 30s BTC trend contradicts signal direction
     # WebSocket price feed toggle — set true to stream YES/NO ask prices
     # via wss://ws-subscriptions-clob.polymarket.com instead of REST polling.
     # Default false = existing REST path unchanged.
@@ -541,8 +554,48 @@ class CryptoDirectionConfig(BaseModel):
     hard_exit_min_hold_seconds: float = 0.0
     hard_exit_min_hold_catastrophic_stop: float = 0.0
 
+    # ── Rescue bracket ────────────────────────────────────────────────────────
+    # When momentum side falls rescue_trigger_drop_cents from entry, buy the
+    # opposite side with USDC in tranches until position is balanced.
+    # Replaces hard exit as primary loss-capping mechanism — no token wallet delay.
+    rescue_trigger_drop_cents: float = 0.06   # e.g. YES@0.58 → rescue triggers at 0.52
+    rescue_confirm_seconds: float = 3.0       # price must stay below trigger for N seconds before buying
+    rescue_max_no_price: float = 0.65         # don't buy NO above 0.65 (P1+rescue > 1.23)
+
+    # ── BTC-lead rescue (early trigger via BTC consecutive ticks) ─────────────
+    # When btc_rescue_early_enabled=true, the Polymarket confirmation window is
+    # bypassed as soon as BTC shows N consecutive adverse ticks AND momentum_ask
+    # has already crossed the rescue threshold.  BTC leads Polymarket by 0.5-2s,
+    # so firing here buys the opposite side while Polymarket still shows the
+    # cheap pre-reversal price — before it reprices upward.
+    # btc_rescue_min_hold_seconds: grace period after Phase 1 fill before BTC
+    # early trigger is armed (avoids noise on entry ticks).
+    btc_rescue_early_enabled: bool = False
+    btc_rescue_consecutive_ticks: int = 3
+    btc_rescue_tick_min_move_pct: float = 0.0001   # 0.01% per tick ≈ $8.50 at BTC=$85k
+    btc_rescue_min_hold_seconds: float = 15.0
+    btc_rescue_lookback_seconds: float = 1.5       # net-move window: compare current BTC to price 1.5s ago
+    btc_rescue_min_net_move_pct: float = 0.0008    # 0.08% net adverse BTC move to fire early rescue (~$57 at $71k)
+
+    # ── BTC-lead Phase 2 reversal (fires before Polymarket reprices) ──────────
+    # When btc_phase2_reversal_enabled=true (requires phase2_peak_reversal_mode),
+    # Phase 2 fires as soon as BTC shows N consecutive adverse ticks while the
+    # position is armed and in the profit zone.  Catches V-shape reversals where
+    # a single 200ms poll misses the entire bounce.
+    btc_phase2_reversal_enabled: bool = False
+    btc_phase2_consecutive_ticks: int = 3
+    btc_phase2_tick_min_move_pct: float = 0.0001   # 0.01% per tick
+
+    # ── Signal-time bracket math floor ───────────────────────────────────────
+    # If 1.0 - momentum_price*(1+fee) - target_y_price*(1+fee) < min_net_bracket_target
+    # the bracket is already deeply underwater at signal time and we skip.
+    # Default -0.10 = off (extremely permissive).  Set to -0.03 to block entries
+    # where bracket math at signal time is worse than -$0.30 per share.
+    min_net_bracket_target: float = -0.10
+
     # ── Early exit layers ────────────────────────────────────────────────────
     shallow_reversal_drop_threshold: float = 0.02  # cents drop from peak to trigger reversal sell (Layer 1)
+    reversal_exit_buffer: float = 0.01             # buffer below armed threshold before Layer 2 reversal exit fires
     crossback_stop_buffer: float = 0.05            # cents below entry to trigger crossback stop (Layer 3)
     # Crossback gets its own short grace (default 3s) — just enough to skip
     # post-fill orderbook noise.  Does NOT inherit hard_exit_min_hold_seconds
@@ -561,6 +614,24 @@ class CryptoDirectionConfig(BaseModel):
     # Minimum window time remaining AFTER the gate sleep before we still enter.
     # If less than this many minutes remain when the gate elapses, skip.
     signal_confirmation_min_minutes_remaining: float = 1.0
+
+    # ── Confidence-tiered position sizing ────────────────────────────────────
+    # Confidence score (1–10) is computed at signal time from signal quality
+    # metrics (BTC move, chop score, lag gap, time remaining, liquidity).
+    # Scores map to three share tiers:
+    #   low  (1-4): weak signal, observe behaviour
+    #   mid  (5-7): medium signal, default shares
+    #   high (8-10): strong signal, full position
+    confidence_shares_low: float = 5.0       # score 1-4: weak signal
+    confidence_shares_mid: float = 10.0      # score 5-7: medium signal (default)
+    confidence_shares_high: float = 15.0     # score 8-10: strong signal
+    confidence_tier_low_max: int = 4          # scores <= this → low tier
+    confidence_tier_high_min: int = 8         # scores >= this → high tier
+    # Overnight chop guard — caps share size during high-whipsaw overnight hours
+    overnight_chop_guard_enabled: bool = False
+    overnight_chop_start_hour_et: int = 0    # midnight ET
+    overnight_chop_end_hour_et: int = 6      # 6am ET (exclusive)
+    overnight_chop_max_shares: float = 5.0   # share cap during overnight window
 
 
 

@@ -109,6 +109,16 @@ class WindowSummary:
     execution_hard_exit_fill_price: float = 0.0
     execution_hard_exit_filled_shares: float = 0.0
     outcome_source: str = "asset_price_proxy"
+    # Confidence score (1–10) from execution summary (0 = not available)
+    confidence_score: int = 0
+    # Did the original directional call (momentum_side) match the final outcome?
+    # None = outcome unknown or no bet, True/False = correct/wrong
+    original_bet_correct: Optional[bool] = None
+    # Rescue timing chain timestamps (0.0 = not applicable)
+    p1_filled_at: float = 0.0
+    rescue_threshold_hit_at: float = 0.0
+    rescue_triggered_at: float = 0.0
+    rescue_filled_at: float = 0.0
 
     @property
     def move_pct(self) -> float:
@@ -266,6 +276,10 @@ class WindowReportWriter:
             phase2_would_fill = bool(obs.get("phase2_would_fill"))
             if obs and obs.get("phase2_would_have_triggered"):
                 phase2_triggered = True
+            # Confidence score from signal event (observe mode — no execution_summary)
+            _signal_confidence = int(last_signal_event.get("confidence_score") or 0)
+            if _signal_confidence > 0:
+                _exec_confidence = _signal_confidence
 
         # Resolve outcome — prefer the directly-passed yes_won flag (most reliable).
         # Post-settlement ask prices are unreliable: after market close both tokens
@@ -346,6 +360,13 @@ class WindowReportWriter:
         execution_hard_exit_reason = ""
         execution_hard_exit_fill_price = 0.0
         execution_hard_exit_filled_shares = 0.0
+        # New fields: confidence score, bet result, rescue timing
+        _exec_confidence: int = 0
+        _exec_original_correct: Optional[bool] = None
+        _exec_p1_filled_at: float = 0.0
+        _exec_rescue_threshold_hit: float = 0.0
+        _exec_rescue_triggered: float = 0.0
+        _exec_rescue_filled: float = 0.0
 
         if self._live_execution and execution_summary:
             used_actual_execution = True
@@ -407,6 +428,14 @@ class WindowReportWriter:
                 share_count = shares
             hyp_pnl_dollars = actual_pnl_dollars
             hyp_pnl_per_share = (actual_pnl_dollars / shares) if shares > 0 else 0.0
+            # Confidence score and bet result from execution summary
+            _exec_confidence = int(execution_summary.get("confidence_score") or 0)
+            _exec_original_correct = execution_summary.get("original_bet_correct")  # None/True/False
+            # Rescue timing chain
+            _exec_p1_filled_at         = float(execution_summary.get("p1_filled_at") or 0.0)
+            _exec_rescue_threshold_hit = float(execution_summary.get("rescue_threshold_hit_at") or 0.0)
+            _exec_rescue_triggered     = float(execution_summary.get("rescue_triggered_at") or 0.0)
+            _exec_rescue_filled        = float(execution_summary.get("rescue_filled_at") or 0.0)
 
         summary = WindowSummary(
             window_ts=window_ts,
@@ -458,6 +487,12 @@ class WindowReportWriter:
             execution_hard_exit_fill_price=execution_hard_exit_fill_price,
             execution_hard_exit_filled_shares=execution_hard_exit_filled_shares,
             outcome_source=outcome_source,
+            confidence_score=_exec_confidence,
+            original_bet_correct=_exec_original_correct,
+            p1_filled_at=_exec_p1_filled_at,
+            rescue_threshold_hit_at=_exec_rescue_threshold_hit,
+            rescue_triggered_at=_exec_rescue_triggered,
+            rescue_filled_at=_exec_rescue_filled,
         )
 
         self._windows.append(summary)
@@ -812,7 +847,8 @@ def _format_window(w: WindowSummary) -> list[str]:
 
     # --- Gate result ---
     if w.signal_fired:
-        lines.append(f"- **Signal:** {w.signal_side} @ {w.signal_price:.3f}")
+        _conf_str = f"  confidence={w.confidence_score}/10" if w.confidence_score > 0 else ""
+        lines.append(f"- **Signal:** {w.signal_side} @ {w.signal_price:.3f}{_conf_str}")
         if w.signal_entry_model:
             lines.append(f"- **Signal path:** `{w.signal_entry_model}`")
         if w.used_actual_execution:
@@ -836,7 +872,23 @@ def _format_window(w: WindowSummary) -> list[str]:
                 f"(saw {w.phase1_ask_size:.1f})"
             )
         if w.phase2_triggered:
-            if w.safe_opposite_price > 0:
+            # Distinguish: was Phase 2 filled by a genuine safe-level reclaim,
+            # or did the BTC early rescue force-close the bracket at a worse price?
+            _rescue_closed = w.rescue_triggered_at > 0 and w.rescue_filled_at > 0
+            if _rescue_closed:
+                if w.safe_opposite_price > 0:
+                    lines.append(
+                        f"- **Phase 2:** ⚡ BTC Rescue closed bracket — "
+                        f"{_opp(w.signal_side)} safe level was armed @ {w.safe_opposite_price:.3f} "
+                        f"but rescue force-filled @ {w.phase2_price:.3f} "
+                        f"(market moved too fast to lock profit)"
+                    )
+                else:
+                    lines.append(
+                        f"- **Phase 2:** ⚡ BTC Rescue closed bracket — "
+                        f"{_opp(w.signal_side)} force-filled @ {w.phase2_price:.3f}"
+                    )
+            elif w.safe_opposite_price > 0:
                 lines.append(
                     f"- **Phase 2:** ✅ Safe level reclaimed — {_opp(w.signal_side)} "
                     f"armed @ {w.safe_opposite_price:.3f}, executed @ {w.phase2_price:.3f}"
@@ -919,7 +971,29 @@ def _format_window(w: WindowSummary) -> list[str]:
                 )
             if execution_refs:
                 lines.append(f"- **Execution refs:** {' '.join(execution_refs)}")
-    else:
+    # --- Original bet result (directional call vs outcome) ---
+    if w.signal_fired and w.original_bet_correct is not None:
+        if w.original_bet_correct:
+            lines.append("- **Original bet result:** ✅ Bet correct (directional call matched outcome)")
+        else:
+            lines.append("- **Original bet result:** ❌ Bet wrong (directional call did not match outcome)")
+
+    # --- Rescue timing chain (only shown when rescue was triggered) ---
+    if w.signal_fired and w.rescue_triggered_at > 0 and w.p1_filled_at > 0:
+        _base = w.p1_filled_at
+        _threshold_s = round(w.rescue_threshold_hit_at - _base, 1) if w.rescue_threshold_hit_at > 0 else None
+        _trigger_s   = round(w.rescue_triggered_at - _base, 1) if w.rescue_triggered_at > 0 else None
+        _filled_s    = round(w.rescue_filled_at - _base, 1) if w.rescue_filled_at > 0 else None
+        _parts: list[str] = ["Fill+0.0s"]
+        if _threshold_s is not None:
+            _parts.append(f"Threshold+{_threshold_s}s")
+        if _trigger_s is not None:
+            _parts.append(f"Trigger+{_trigger_s}s")
+        if _filled_s is not None:
+            _parts.append(f"Filled+{_filled_s}s")
+        lines.append(f"- **Timeline:** {' → '.join(_parts)}")
+
+    if not w.signal_fired:
         dominant_label = _GATE_LABELS.get(w.dominant_gate_fail, w.dominant_gate_fail)
         lines.append(f"- **Could not place bet:** {dominant_label}")
 

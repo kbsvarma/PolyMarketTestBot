@@ -52,6 +52,7 @@ import json
 import math
 import time
 from dataclasses import dataclass, field
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -117,6 +118,8 @@ GATE_COOLDOWN = "ALREADY_FIRED_THIS_WINDOW"
 GATE_NO_STATE = "NO_WINDOW_STATE"
 GATE_PERSISTENCE = "PERSISTENCE_PENDING"
 GATE_FIRED = "SIGNAL_FIRED"
+GATE_BTC_TREND = "BTC_TREND_CONTRADICTS"
+GATE_BRACKET_MATH = "BRACKET_MATH_TOO_NEGATIVE"
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +156,11 @@ class DirectionSignalEvaluator:
 
         self._state: _WindowState | None = None
         self._last_event: BracketSignalEvent | None = None   # most recent signal event
+
+        # Rolling BTC price buffer for EMA trend filter.
+        # Stores (timestamp, price) tuples; sampled every evaluate() call (~0.25s).
+        # maxlen=500 covers ~125s of history at 0.25s poll — enough for 30s and 60s lookbacks.
+        self._price_buffer: deque[tuple[float, float]] = deque(maxlen=500)
 
         # Ensure log directories exist
         Path(cfg.signal_event_log_path).parent.mkdir(parents=True, exist_ok=True)
@@ -323,6 +331,25 @@ class DirectionSignalEvaluator:
     def _required_shares(self) -> float:
         return max(round(self._cfg.phase1_shares, 1), self._cfg.min_bracket_shares)
 
+    def _tiered_shares(self, lag_gap: float) -> float:
+        """
+        Scale Phase 1 size by signal confidence.
+        Strong lag (>= strong_threshold) → phase1_shares_strong (15 default)
+        Weak   lag (<  weak_threshold)   → phase1_shares_weak   (5  default)
+        Medium lag (in between)          → phase1_shares         (10 default)
+        Falls back to _required_shares() if config keys absent or zero.
+        """
+        strong_threshold = float(getattr(self._cfg, "phase1_size_tier_strong_lag", -0.05))
+        weak_threshold   = float(getattr(self._cfg, "phase1_size_tier_weak_lag",   -0.10))
+        shares_strong    = float(getattr(self._cfg, "phase1_shares_strong", 0.0))
+        shares_weak      = float(getattr(self._cfg, "phase1_shares_weak",   0.0))
+        min_s = self._cfg.min_bracket_shares
+        if lag_gap >= strong_threshold and shares_strong > 0:
+            return max(round(shares_strong, 1), min_s)
+        if lag_gap < weak_threshold and shares_weak > 0:
+            return max(round(shares_weak, 1), min_s)
+        return self._required_shares()
+
     def update_post_signal(
         self,
         yes_ask: float,
@@ -470,6 +497,50 @@ class DirectionSignalEvaluator:
                     )
 
     # ------------------------------------------------------------------ #
+    # Short-term BTC trend (EMA proxy via 30s price lookback)
+    # ------------------------------------------------------------------ #
+
+    def _compute_short_trend(
+        self, current_price: float, lookback_seconds: float = 30.0
+    ) -> tuple[str, float]:
+        """
+        Compare current BTC price to the price ~lookback_seconds ago.
+        Returns (trend_direction, pct_change).
+
+        trend_direction: "UP" | "DOWN" | "NEUTRAL"
+        pct_change: (current - past) / past  (signed %)
+
+        Used as an EMA-proxy entry filter: if BTC is falling in the last 30s
+        but signal is YES (buy UP), that's a contradicting trend — block the entry.
+
+        Needs at least 2 entries in the price buffer spanning >= lookback_seconds.
+        """
+        if len(self._price_buffer) < 2:
+            return "NEUTRAL", 0.0
+
+        now_ts = time.time()
+        target_ts = now_ts - lookback_seconds
+
+        # Find the most-recent sample that is at or before target_ts
+        past_price: float | None = None
+        for ts, px in self._price_buffer:
+            if ts <= target_ts:
+                past_price = px
+            else:
+                break  # deque is ordered oldest→newest
+
+        if past_price is None or past_price <= 0:
+            return "NEUTRAL", 0.0
+
+        pct = (current_price - past_price) / past_price
+        neutral_band = 0.0001  # < 0.01% move → neutral (noise)
+        if pct > neutral_band:
+            return "UP", pct
+        elif pct < -neutral_band:
+            return "DOWN", pct
+        return "NEUTRAL", pct
+
+    # ------------------------------------------------------------------ #
     # Signal evaluation — the main entry point every poll cycle
     # ------------------------------------------------------------------ #
 
@@ -493,6 +564,9 @@ class DirectionSignalEvaluator:
           no_ask      : best ask price for the NO token
           market_meta : {market_id, yes_token_id, no_token_id, liquidity, volume}
         """
+        # Update rolling price buffer (used by EMA trend filter at entry time).
+        self._price_buffer.append((time.time(), asset_price))
+
         # Run all gates sequentially — first failure short-circuits and logs
         gate = self._run_gates(asset_price, yes_ask, no_ask)
         _log_evaluation(
@@ -636,6 +710,27 @@ class DirectionSignalEvaluator:
                 fired_side=state.signal_fired_side,
             )
 
+        # ---- Gate 6b: BTC short-term momentum direction filter ----
+        # Block entry if recent BTC spot price movement CONTRADICTS the signal.
+        # e.g., buying NO (BTC won't rise) while BTC has been trending UP in the
+        # last 60s means BTC is already moving against us — skip.
+        # NEUTRAL (choppy/flat) is always allowed.
+        if getattr(self._cfg, "btc_trend_filter_enabled", True):
+            lookback = float(getattr(self._cfg, "btc_trend_filter_lookback_seconds", 60.0))
+            trend_dir, trend_pct = self._compute_short_trend(asset_price, lookback)
+            contradicts = (
+                (momentum_side == "YES" and trend_dir == "DOWN") or
+                (momentum_side == "NO" and trend_dir == "UP")
+            )
+            if contradicts:
+                return fail(
+                    GATE_BTC_TREND,
+                    btc_trend=trend_dir,
+                    btc_trend_pct=round(trend_pct, 6),
+                    momentum_side=momentum_side,
+                    lookback_seconds=lookback,
+                )
+
         # ---- Gate 7: Lag gap ----
         # The GBM fair-value estimate for momentum_side must exceed the actual
         # Polymarket price by >= lag_threshold. This means the market hasn't
@@ -718,6 +813,21 @@ class DirectionSignalEvaluator:
         )
         if persistence_gate is not None:
             return persistence_gate
+
+        # ---- Gate: Bracket math floor ----
+        min_bracket = float(getattr(self._cfg, "min_net_bracket_target", -0.10))
+        if min_bracket > -0.99:
+            fee_x = taker_fee(momentum_price, category="crypto price")
+            fee_y = taker_fee(opposite_price, category="crypto price")
+            net_bracket = 1.0 - momentum_price * (1 + fee_x) - opposite_price * (1 + fee_y)
+            if net_bracket < min_bracket:
+                return {
+                    "result": GATE_BRACKET_MATH,
+                    "net_bracket_at_signal": round(net_bracket, 4),
+                    "min_net_bracket_target": round(min_bracket, 4),
+                    "momentum_price": round(momentum_price, 4),
+                    "opposite_price": round(opposite_price, 4),
+                }
 
         # ---- All gates passed ----
         return {
@@ -1009,6 +1119,31 @@ class DirectionSignalEvaluator:
             6,
         )
 
+        # Compute 30-second BTC trend from rolling price buffer.
+        # Compares current price to the most recent sample >= 30s ago.
+        btc_ema_trend, btc_ema_trend_pct = self._compute_short_trend(asset_price, lookback_seconds=30.0)
+
+        # ── Confidence score (1–10) ──────────────────────────────────────────
+        # Weighted composite of signal quality metrics, scaled to 1–10.
+        _btc_move_score   = min(abs(float(gate.get("asset_move_pct") or 0.0)) / 0.0010, 1.0)
+        _chop_score_raw   = float(gate.get("chop_score") or 0.0)
+        _lag_score        = min(abs(float(gate.get("lag_gap") or 0.0)) / 0.08, 1.0)
+        _time_score       = min(float(gate.get("minutes_remaining") or 0.0) / 4.5, 1.0)
+        _momentum_ask_size = float(
+            market_meta.get("yes_ask_size", 0.0)
+            if gate.get("momentum_side") == "YES"
+            else market_meta.get("no_ask_size", 0.0)
+        )
+        _liquidity_score  = min(_momentum_ask_size / 50.0, 1.0)
+        _raw_conf = (
+            _btc_move_score   * 0.40
+            + _chop_score_raw * 0.25
+            + _lag_score      * 0.20
+            + _time_score     * 0.10
+            + _liquidity_score * 0.05
+        )
+        confidence_score: int = max(1, min(10, round(_raw_conf * 10)))
+
         event = BracketSignalEvent(
             event_id=str(uuid4()),
             fired_at=datetime.now(timezone.utc),
@@ -1034,17 +1169,19 @@ class DirectionSignalEvaluator:
                 if momentum_side == "YES"
                 else market_meta.get("yes_ask_size", 0.0)
             ),
-            required_shares=self._required_shares(),
+            required_shares=self._tiered_shares(gate["lag_gap"]),
             phase1_would_fill=(
                 float(
                     market_meta.get("yes_ask_size", 0.0)
                     if momentum_side == "YES"
                     else market_meta.get("no_ask_size", 0.0)
-                ) >= self._required_shares()
+                ) >= self._tiered_shares(gate["lag_gap"])
             ),
             implied_momentum_price=gate["implied_momentum_price"],
             lag_gap=gate["lag_gap"],
             chop_score=gate["chop_score"],
+            btc_ema_trend=btc_ema_trend,
+            btc_ema_trend_pct=round(btc_ema_trend_pct, 6),
             checkpoints=list(state.checkpoints),
             fee_at_momentum_price=round(fee_x, 6),
             fee_at_target_y=round(fee_y, 6),
@@ -1054,6 +1191,7 @@ class DirectionSignalEvaluator:
             no_token_id=market_meta.get("no_token_id", ""),
             market_liquidity=market_meta.get("liquidity", 0.0),
             market_volume=market_meta.get("volume", 0.0),
+            confidence_score=confidence_score,
         )
 
         # Update window state so post-signal tracking and cooldown work
@@ -1582,7 +1720,7 @@ async def run_bracket_signal_observer(
 
                 # Phase 2 monitoring — check for bracket entry conditions
                 if executor is not None:
-                    await executor.tick(asset, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+                    await executor.tick(asset, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid, asset_price=asset_price)
 
                 # Check if all signal gates pass
                 if not w.is_ready():

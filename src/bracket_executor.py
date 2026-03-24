@@ -47,6 +47,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -147,7 +148,64 @@ class BracketPosition:
 
     # ── Tuning diagnostics ───────────────────────────────────────────────
     signal_minutes_remaining: float = 0.0   # minutes left in window when signal fired (entry filter calibration)
+    # Signal quality snapshot — captured from BracketSignalEvent at position creation.
+    # Logged on every exit event so we can correlate entry quality with outcome.
+    signal_lag_gap:           float = 0.0   # GBM implied - actual price (positive = favourable lag)
+    signal_chop_score:        float = 0.0   # 0.0 (choppy) → 1.0 (clean directional move)
+    signal_asset_move_pct:    float = 0.0   # BTC % move from window open at signal time
+    signal_opposite_price:    float = 0.0   # opposite-side ask at signal time
+    signal_momentum_ask_size: float = 0.0   # momentum-side book depth (shares) at signal time
+    signal_implied_price:     float = 0.0   # GBM fair-value estimate for momentum side
     p2_resting_posted:        bool  = False  # True if a GTC resting P2 order was ever successfully posted
+
+    # ── Token settlement window ───────────────────────────────────────────
+    # Polymarket ERC-1155 tokens take ~90-120s to credit on-chain after a FOK
+    # buy. Sells fail during this window. We block sell exits and run the
+    # settlement hedge instead. No API polling — set purely by elapsed time
+    # since p1_filled_at >= _SETTLEMENT_WINDOW_SECONDS.
+    p1_sell_ready:      bool  = False  # True once settlement window has elapsed
+    p1_sell_ready_secs: float = 0.0   # seconds from fill to window-clear (diagnostics)
+
+    # ── Settlement hedge ──────────────────────────────────────────────────
+    # When tokens haven't settled (p1_sell_ready=False) and price moves against
+    # us, we buy the OPPOSITE side instead of trying to sell. This creates a
+    # delta-neutral bracket that settles at exactly (1.00 - entry - hedge) per
+    # share — a capped, predictable loss instead of a catastrophic binary loss.
+    # Buying uses USDC (always available), so it works during the settlement gap.
+    settlement_hedge_triggered:       bool  = False
+    settlement_hedge_fill_price:      float = 0.0
+    settlement_hedge_filled_shares:   float = 0.0
+    settlement_hedge_last_attempt_ts: float = 0.0
+
+    # ── Rescue bracket (downside protection) ──────────────────────────────
+    # When momentum-side price falls rescue_trigger_drop_cents below entry,
+    # start buying the OPPOSITE side with USDC (immediate — no wallet delay)
+    # in tranches until the position is balanced (rescue_filled_shares ≈ p1_shares).
+    # Unlike settlement hedge (token-window only), rescue fires any time.
+    # Unlike Phase 2 (profit-lock only), rescue accepts a capped loss.
+    # Bracket cost = P1 + avg_rescue; max loss = (cost - 1.0) × shares.
+    rescue_triggered:         bool  = False  # True once drop threshold confirmed (after confirm window)
+    rescue_threshold_hit_at:  float = 0.0   # timestamp when price first crossed the drop threshold
+    rescue_triggered_at:      float = 0.0   # timestamp when rescue_triggered first became True
+    rescue_filled_at:         float = 0.0   # timestamp when rescue fill completed (RESCUE_COMPLETE)
+    rescue_filled_shares:     float = 0.0   # total opposite shares rescued so far
+    rescue_weighted_cost:     float = 0.0   # sum(price × shares) for weighted avg
+    rescue_last_attempt_ts:   float = 0.0   # cooldown tracker between retry attempts
+
+    # ── BTC tick buffer (for early rescue / Phase 2 BTC-lead detection) ──────
+    # Stores (timestamp, btc_price) tuples from each poll cycle once Phase 1
+    # fills.  Used by _btc_consecutive_adverse_ticks() to detect 3+ ticks of
+    # sustained directional BTC movement before Polymarket reprices — lets us
+    # fire rescue / Phase 2 during the BTC-Polymarket lag window.
+    btc_tick_buffer: Any = field(default_factory=lambda: deque(maxlen=50))
+    # Tracks whether the BTC-based early rescue has already been triggered so
+    # the Polymarket confirmation block is bypassed exactly once.
+    btc_rescue_early_fired:  bool = False
+    # Tracks whether the BTC-based Phase 2 reversal has already been fired.
+    btc_phase2_reversal_fired: bool = False
+
+    # ── Confidence score ─────────────────────────────────────────────────
+    confidence_score: int = 5     # 1–10 composite score computed at signal time
 
     # ── Outcome (filled at window close) ─────────────────────────────────
     outcome:        str   = ""    # "YES_WINS" | "NO_WINS" | "UNKNOWN"
@@ -187,7 +245,14 @@ class BracketExecutor:
         # "GAP_TO_CEILING:0.032>0.030", "CONCURRENT_SKIP") + "EXECUTED".
         self._filter_stats: dict[str, int] = {}
 
-        audit_path = Path(cfg.bracket_audit_log_path)
+        # Resolve audit path relative to project root (parent of src/), not CWD.
+        # This prevents JSONL going to a wrong location when bot is started from
+        # a worktree or different working directory.
+        _raw_audit = Path(cfg.bracket_audit_log_path)
+        if _raw_audit.is_absolute():
+            audit_path = _raw_audit
+        else:
+            audit_path = Path(__file__).parent.parent / _raw_audit
         audit_path.parent.mkdir(parents=True, exist_ok=True)
         self._audit_path = audit_path
 
@@ -355,7 +420,7 @@ class BracketExecutor:
                 seen_prices: set[float] = set()
                 for lv in bids:
                     p = round(float(lv.price), 2)
-                    if p > 0.01 and p not in seen_prices:
+                    if p > 0.01 and p >= fallback_floor and p not in seen_prices:
                         attempt_prices.append(p)
                         seen_prices.add(p)
         except Exception as exc:
@@ -799,40 +864,14 @@ class BracketExecutor:
 
         return last_visible
 
-    async def _prime_token_sell_readiness(self, token_id: str) -> None:
-        """
-        Best-effort sell-side allowance refresh right after Phase 1 fills.
+    # Polygon ERC-1155 tokens take ~90-120s to credit after a FOK buy.
+    # We block sell exits for this window and use the settlement hedge instead.
+    # No API polling needed — purely time-based from pos.p1_filled_at.
+    _SETTLEMENT_WINDOW_SECONDS: float = 120.0
 
-        This keeps the signal path intact while improving the odds that a fast
-        5-minute hard exit can sell the newly bought token immediately.
-
-        Calls ensure_allowance first (approves the USDC spend), then waits for
-        the token balance to propagate into the portfolio API.  Without the
-        wait, the stop could fire in the next tick and see visible_position=0
-        (token still settling), causing every sell attempt to break immediately
-        before placing any order.
-        """
-        ensure_allowance = getattr(self._client, "ensure_token_sell_allowance", None)
-        if not token_id:
-            return
-        if callable(ensure_allowance):
-            try:
-                await ensure_allowance(token_id)
-            except Exception as exc:
-                logger.warning(
-                    "BracketExecutor: post-fill sell readiness refresh failed  token={} error={}",
-                    token_id,
-                    exc,
-                )
-        # Wait for the token to appear as spendable in the portfolio.  The CLOB
-        # fill completes before the balance is visible; without this wait a hard
-        # exit firing seconds later will see 0 shares and never place any order.
-        visible = await self._wait_for_visible_token_position(token_id)
-        if visible is None or visible <= 1e-6:
-            logger.warning(
-                "BracketExecutor: token not yet visible after fill readiness wait  token={}",
-                token_id,
-            )
+    # Slippage buffer added to opposite_ask on hedge FOK orders so the order
+    # fills even if the book moves slightly between tick and API arrival.
+    _HEDGE_SLIPPAGE_BUFFER: float = 0.02
 
     async def _reconcile_ambiguous_phase1_submission(
         self,
@@ -1038,6 +1077,20 @@ class BracketExecutor:
         if min_mins > 0 and event.minutes_remaining < min_mins:
             return True, f"LOW_TIME:{event.minutes_remaining:.1f}min<{min_mins}"
 
+        # 4. EMA trend filter — block entries where 30s BTC trend contradicts signal
+        # YES signal + BTC falling in last 30s = lag model wrong direction → skip
+        # NO signal + BTC rising in last 30s = lag model wrong direction → skip
+        if bool(getattr(self._cfg, "entry_filter_check_ema_trend", True)):
+            ema_trend = getattr(event, "btc_ema_trend", "NEUTRAL")
+            if ema_trend != "NEUTRAL":
+                contradicts = (
+                    (event.momentum_side == "YES" and ema_trend == "DOWN")
+                    or (event.momentum_side == "NO"  and ema_trend == "UP")
+                )
+                if contradicts:
+                    ema_pct = getattr(event, "btc_ema_trend_pct", 0.0)
+                    return True, f"EMA_CONTRA:{event.momentum_side}_vs_{ema_trend}({ema_pct*100:.3f}%)"
+
         return False, ""
 
     # ================================================================== #
@@ -1235,8 +1288,40 @@ class BracketExecutor:
 
         # ── Size: fixed share count for parity with the observer report ──
         signal_price = round(_confirmed_signal_price or event.momentum_price, 4)
+        # Apply confidence-tiered sizing if configured
+        _conf_score = int(getattr(event, "confidence_score", 5))
+        _conf_low_max  = int(getattr(self._cfg, "confidence_tier_low_max", 4))
+        _conf_high_min = int(getattr(self._cfg, "confidence_tier_high_min", 8))
+        _base_shares = float(self._cfg.phase1_shares)
+        if _conf_score <= _conf_low_max:
+            _base_shares = float(getattr(self._cfg, "confidence_shares_low", _base_shares))
+        elif _conf_score >= _conf_high_min:
+            _base_shares = float(getattr(self._cfg, "confidence_shares_high", _base_shares))
+        else:
+            _base_shares = float(getattr(self._cfg, "confidence_shares_mid", _base_shares))
+        # ── Overnight chop guard [C] ────────────────────────────────────────
+        # Cap shares during high-whipsaw overnight window (default midnight–6am ET).
+        # Data: Mar 23 23:00 = -$10.49 (0W/7L), Mar 24 01:00 = -$5.47 (4W/8L).
+        # All losses were rescue whipsaws in choppy low-liquidity conditions.
+        _overnight_enabled = bool(getattr(self._cfg, "overnight_chop_guard_enabled", False))
+        if _overnight_enabled:
+            _et_offset_hours = -4  # EDT (UTC-4); bot handles DST implicitly via fixed offset
+            _now_et_hour = (datetime.now(timezone.utc).hour + _et_offset_hours) % 24
+            _night_start = int(getattr(self._cfg, "overnight_chop_start_hour_et", 0))
+            _night_end   = int(getattr(self._cfg, "overnight_chop_end_hour_et", 6))
+            _night_cap   = float(getattr(self._cfg, "overnight_chop_max_shares", 5.0))
+            # Handle wrap-around (e.g. 22:00–04:00) — current window is 0–6 so no wrap needed
+            _in_overnight = _night_start <= _now_et_hour < _night_end
+            if _in_overnight and _base_shares > _night_cap:
+                logger.info(
+                    "BracketExecutor: 🌙 Overnight chop guard active ({}:xx ET) — "
+                    "capping shares {:.0f} → {:.0f}",
+                    _now_et_hour, _base_shares, _night_cap,
+                )
+                _base_shares = _night_cap
+        # ────────────────────────────────────────────────────────────────────
         target_shares = max(
-            round(self._cfg.phase1_shares, 3),
+            round(_base_shares, 3),
             self._cfg.min_bracket_shares,
         )
         min_shares = max(round(self._cfg.min_bracket_shares, 3), 0.001)
@@ -1643,6 +1728,10 @@ class BracketExecutor:
                         "status": attempt_status,
                         "fill_payload": fill_payload,
                         "attempt_log": attempt_log,
+                        "signal_lag_gap": round(float(getattr(event, "lag_gap", 0.0) or 0.0), 6),
+                        "signal_chop_score": round(float(getattr(event, "chop_score", 0.0) or 0.0), 4),
+                        "signal_asset_move_pct": round(float(getattr(event, "asset_move_pct", 0.0) or 0.0) * 100, 5),
+                        "signal_minutes_remaining": round(float(event.minutes_remaining or 0.0), 2),
                     })
                     self._cache_signal_attempt_summary(
                         event=event,
@@ -1679,6 +1768,10 @@ class BracketExecutor:
                 "shares": shares,
                 "fill_payload": fill_payload,
                 "attempt_log": attempt_log,
+                "signal_lag_gap": round(float(getattr(event, "lag_gap", 0.0) or 0.0), 6),
+                "signal_chop_score": round(float(getattr(event, "chop_score", 0.0) or 0.0), 4),
+                "signal_asset_move_pct": round(float(getattr(event, "asset_move_pct", 0.0) or 0.0) * 100, 5),
+                "signal_minutes_remaining": round(float(event.minutes_remaining or 0.0), 2),
             })
             self._cache_signal_attempt_summary(
                 event=event,
@@ -1707,6 +1800,13 @@ class BracketExecutor:
             p1_order_id=order_id,
             p2_token_id=opposite_token_id,
             signal_minutes_remaining=round(float(event.minutes_remaining or 0.0), 2),
+            signal_lag_gap=round(float(getattr(event, "lag_gap", 0.0) or 0.0), 6),
+            signal_chop_score=round(float(getattr(event, "chop_score", 0.0) or 0.0), 4),
+            signal_asset_move_pct=round(float(getattr(event, "asset_move_pct", 0.0) or 0.0), 6),
+            signal_opposite_price=round(float(getattr(event, "opposite_price", 0.0) or 0.0), 4),
+            signal_momentum_ask_size=round(float(getattr(event, "momentum_ask_size", 0.0) or 0.0), 2),
+            signal_implied_price=round(float(getattr(event, "implied_momentum_price", 0.0) or 0.0), 6),
+            confidence_score=int(getattr(event, "confidence_score", 5)),
         )
         self._filter_stats["EXECUTED"] = self._filter_stats.get("EXECUTED", 0) + 1
 
@@ -1715,7 +1815,7 @@ class BracketExecutor:
             pos.p1_fill_price = fill_price
             pos.p1_filled_at = time.time()
             pos.p1_notional_usd = round(pos.p1_fill_price * shares, 4)
-            await self._prime_token_sell_readiness(pos.p1_token_id)
+            # p1_sell_ready is set by time elapsed in tick() — no API polling needed
             logger.info(
                 "BracketExecutor: Phase 1 FILLED (FOLLOW_TAKER)  "
                 "asset={}  fill_price={:.4f}  signal_price={:.4f} "
@@ -1736,6 +1836,15 @@ class BracketExecutor:
                 "style": "FOLLOW_TAKER",
                 "execution_mode": self.execution_mode,
                 "attempt_log": attempt_log,
+                # ── Signal quality at entry (for post-run calibration) ──────
+                "signal_lag_gap": pos.signal_lag_gap,
+                "signal_chop_score": pos.signal_chop_score,
+                "signal_asset_move_pct": round(pos.signal_asset_move_pct * 100, 5),
+                "signal_opposite_price": pos.signal_opposite_price,
+                "signal_momentum_ask_size": pos.signal_momentum_ask_size,
+                "signal_implied_price": pos.signal_implied_price,
+                "signal_minutes_remaining": pos.signal_minutes_remaining,
+                "confidence_score": pos.confidence_score,
             })
         # PASSIVE_LIMIT: stays PHASE1_PENDING; tick() polls for fill.
 
@@ -1757,6 +1866,7 @@ class BracketExecutor:
             "window_ts": event.window_open_ts,
             "window_close_ts": event.window_close_ts,
             "execution_mode": self.execution_mode,
+            "confidence_score": int(getattr(event, "confidence_score", 5)),
         })
 
         return True
@@ -1814,12 +1924,18 @@ class BracketExecutor:
         *,
         yes_bid: float = 0.0,
         no_bid: float = 0.0,
+        asset_price: float = 0.0,
     ) -> None:
         """
         Called every poll cycle (~1 s) per asset.
 
           PHASE1_PENDING → poll CLOB for fill (PASSIVE_LIMIT only)
           PHASE1_FILLED  → check hard exit first, then Phase 2 if still open
+
+        asset_price: live BTC/ETH spot price (from Binance WebSocket via watcher).
+          When non-zero, it is appended to pos.btc_tick_buffer so that
+          _btc_consecutive_adverse_ticks() can detect early reversal signals
+          before Polymarket reprices.
         """
         for pos in list(self._positions.values()):
             if pos.asset != asset:
@@ -1827,42 +1943,760 @@ class BracketExecutor:
             if pos.phase == BracketPhase.PHASE1_PENDING:
                 await self._poll_phase1_fill(pos)
             elif pos.phase == BracketPhase.PHASE1_FILLED:
+                # ── Append BTC spot price to tick buffer ──────────────────────
+                # Only capture when we have a live price (non-zero).  The deque
+                # is bounded at maxlen=50 so it never grows unboundedly.
+                if asset_price > 0:
+                    pos.btc_tick_buffer.append((time.time(), asset_price))
+
+                # Time-based settlement window: no API polling.
+                # Sells are blocked for _SETTLEMENT_WINDOW_SECONDS after fill;
+                # the settlement hedge fires instead during that window.
+                if not pos.p1_sell_ready and pos.p1_filled_at > 0:
+                    _elapsed = time.time() - pos.p1_filled_at
+                    if _elapsed >= self._SETTLEMENT_WINDOW_SECONDS:
+                        pos.p1_sell_ready = True
+                        pos.p1_sell_ready_secs = round(_elapsed, 1)
+                        logger.info(
+                            "BracketExecutor: ✅ settlement window elapsed — sells unblocked  "
+                            "asset={}  elapsed={:.1f}s  position_id={}",
+                            pos.asset, _elapsed, pos.position_id,
+                        )
+
                 # Update running peak of momentum-side ask since fill.
                 _momentum_ask = yes_ask if pos.momentum_side == "YES" else no_ask
                 if _momentum_ask > 0 and _momentum_ask > pos.peak_momentum_price:
                     pos.peak_momentum_price = _momentum_ask
 
-                # Layer 1: Shallow reversal sell — armed but never tightened, price
-                # reversed from peak.  Fires before hard exit (at a better price).
-                await self._check_shallow_reversal_sell(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+                # Layer 0: Settlement hedge — during token settlement window, buy
+                # opposite side instead of selling (tokens not yet credited to wallet).
+                await self._check_settlement_hedge(pos, yes_ask, no_ask)
                 if pos.phase != BracketPhase.PHASE1_FILLED:
-                    continue
+                    continue  # hedge fired → BRACKET_COMPLETE, skip all exit layers
 
-                # Layer 3: Pre-arm crossback stop — never armed, price drifted below
-                # entry by the configured buffer.  Cuts loss before hard-exit level.
-                await self._check_crossback_stop(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+                # Rescue bracket — fires when momentum side falls rescue_trigger_drop_cents
+                # below entry.  Buys opposite with USDC in tranches until balanced.
+                # Once rescue_triggered, all sell-based exits are suppressed — we commit
+                # to the bracket approach (buy NO) instead of selling YES tokens.
+                await self._check_rescue_bracket(pos, yes_ask, no_ask)
                 if pos.phase != BracketPhase.PHASE1_FILLED:
-                    continue
+                    continue  # rescue complete → BRACKET_COMPLETE
 
-                # Layer 4: Hard exit — existing last-resort stop (50c or final window).
-                await self._check_hard_exit(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
-                # phase2_max_entry_price: if set, skip Phase 2 for high-entry scalp trades.
-                # High entries (e.g. 0.62-0.65) have thin P2 margin; shallow reversal exits
-                # them quickly for a small profit without needing a bracket hedge.
+                if not pos.rescue_triggered:
+                    # Layer 1: Shallow reversal sell — armed but never tightened, price
+                    # reversed from peak.  Fires before hard exit (at a better price).
+                    await self._check_shallow_reversal_sell(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+                    if pos.phase != BracketPhase.PHASE1_FILLED:
+                        continue
+
+                    # Layer 2: Reversal exit — armed (safe_y or ideal_y confirmed), momentum
+                    # crosses back below the armed threshold.  Catches tightened positions
+                    # (which Layer 1 skips) and fires earlier than the 0.50 hard exit floor.
+                    await self._check_reversal_exit(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+                    if pos.phase != BracketPhase.PHASE1_FILLED:
+                        continue
+
+                    # Layer 3: Pre-arm crossback stop — never armed, price drifted below
+                    # entry by the configured buffer.  Cuts loss before hard-exit level.
+                    await self._check_crossback_stop(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+                    if pos.phase != BracketPhase.PHASE1_FILLED:
+                        continue
+
+                    # Layer 4: Hard exit — last-resort stop (50c or final window).
+                    # Suppressed while rescue is active — rescue buys NO instead of selling YES.
+                    await self._check_hard_exit(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+
+                # Phase 2 (profit locking): safe_y / ideal_y — only when rescue NOT active.
+                # Once rescue fires, the downside is bracketed; Phase 2 is redundant.
                 _p2_max_entry = float(getattr(self._cfg, "phase2_max_entry_price", 0.0) or 0.0)
                 _p2_entry_ok  = _p2_max_entry <= 0 or (pos.p1_fill_price or pos.p1_price) < _p2_max_entry
-                if pos.phase == BracketPhase.PHASE1_FILLED and self._cfg.phase2_enabled and _p2_entry_ok and not pos.hard_exit_reason and not pos.early_exit_partial_reason:
+                if (
+                    not pos.rescue_triggered
+                    and pos.phase == BracketPhase.PHASE1_FILLED
+                    and self._cfg.phase2_enabled
+                    and _p2_entry_ok
+                    and not pos.hard_exit_reason
+                    and not pos.early_exit_partial_reason
+                ):
                     await self._check_phase2(pos, yes_ask, no_ask)
 
             elif pos.phase == BracketPhase.PHASE2_PENDING and pos.p2_resting_order_id:
                 # Resting Phase 2 order is live: poll fill status each tick.
                 await self._poll_phase2_resting_order(pos)
                 if pos.phase == BracketPhase.PHASE2_PENDING:
+                    # Reversal exit: if momentum drops back below the armed threshold,
+                    # cancel the resting P2 and sell P1 while liquidity exists.
+                    # This prevents "zombie" positions where hard exit fires 20-40 times
+                    # on a dry book after a violent reversal.
+                    await self._check_reversal_exit(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+                if pos.phase == BracketPhase.PHASE2_PENDING:
                     # Still pending — also check hard exit (stop hit cancels P2 and
                     # falls through to a normal Phase 1 sell).
                     await self._check_hard_exit(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
 
     # ── Hard exit — cut losses mid-window ────────────────────────────────
+
+    # ── Layer 0: Settlement hedge ─────────────────────────────────────────
+
+    async def _check_settlement_hedge(
+        self,
+        pos: BracketPosition,
+        yes_ask: float,
+        no_ask: float,
+    ) -> None:
+        """
+        During the Polygon token settlement window (~90-120s after FOK buy),
+        conditional tokens are not yet credited to the wallet and ALL sell
+        orders fail with "not enough balance / allowance".
+
+        Instead of trying to sell (which always fails), buy the OPPOSITE side
+        using USDC (always available — no settlement delay). This creates a
+        delta-neutral bracket:
+
+          At settlement, exactly one side pays $1/share, the other $0.
+          Guaranteed PnL per share = 1.00 − entry_price − hedge_price
+          (negative = locked loss, but fully predictable and capped)
+
+        Example: entry NO @ 0.60, hedge YES @ 0.50 → loss = 0.10/share
+        vs. riding to 1¢ settlement → loss = 0.59/share
+
+        Fires only when:
+          • p1_sell_ready = False (settlement window still active)
+          • momentum_ask has fallen by crossback_stop_buffer from entry
+          • opposite_ask × shares ≥ $1.00 (Polymarket minimum notional)
+            — clears automatically when opposite side rises to ~$0.50+
+        """
+        if pos.phase != BracketPhase.PHASE1_FILLED:
+            return
+        if pos.p1_sell_ready:
+            return  # settlement window elapsed — normal sell exits are active
+        if pos.settlement_hedge_triggered:
+            return  # already hedged this position
+        if pos.hard_exit_reason or pos.early_exit_partial_reason:
+            return
+
+        # 2-second retry cooldown — faster retries during fast crashes so
+        # the FOK re-submits while the opposite side is still cheap.
+        hedge_cooldown = 2.0
+        now_ts = time.time()
+        if (
+            pos.settlement_hedge_last_attempt_ts > 0
+            and (now_ts - pos.settlement_hedge_last_attempt_ts) < hedge_cooldown
+        ):
+            return
+
+        momentum_ask = yes_ask if pos.momentum_side == "YES" else no_ask
+        opposite_ask = no_ask  if pos.momentum_side == "YES" else yes_ask
+        opposite_token_id = pos.p2_token_id
+
+        if momentum_ask <= 0 or opposite_ask <= 0 or not opposite_token_id:
+            return
+
+        entry  = pos.p1_fill_price or pos.p1_price
+        buffer = float(getattr(self._cfg, "crossback_stop_buffer", 0.04) or 0.04)
+
+        # Trigger: fixed drop from entry only.
+        # Removed trailing stop from peak — data shows it fired EARLIER than
+        # the base buffer whenever price briefly peaked then reversed, causing
+        # hedges on correct-direction signals. ALL 6 settled hedge losses were
+        # on positions that ultimately won. Plain fixed buffer is more conservative.
+        _trigger = entry - buffer
+
+        if momentum_ask > _trigger:
+            return  # not far enough against us yet
+
+        shares = pos.p1_shares
+        min_notional = float(getattr(self._cfg, "min_order_notional_usd", 1.0) or 1.0)
+        notional = round(shares * opposite_ask, 4)
+
+        if notional < min_notional:
+            # Opposite side hasn't risen enough yet — retry each tick until it does.
+            # (Happens on slow declines; fast crashes clear this immediately.)
+            logger.debug(
+                "BracketExecutor: settlement hedge waiting for opposite side to rise  "
+                "asset={}  opposite_ask={:.4f}  notional={:.4f}  min={:.2f}  position_id={}",
+                pos.asset, opposite_ask, notional, min_notional, pos.position_id,
+            )
+            return
+
+        # Fire immediately at current opposite ask — no waiting.
+        # When momentum crashes (e.g. NO 0.59→0.40), the opposite (YES) rises
+        # (0.41→0.60), moving AWAY from break-even. Waiting for break-even is
+        # impossible in a crash and just exposes us to full binary loss.
+        # Add a 2-cent slippage buffer so the FOK lands even if the ask moves
+        # slightly between tick and API arrival.
+        break_even_price = round(1.0 - entry, 2)
+        target_price     = min(round(opposite_ask + self._HEDGE_SLIPPAGE_BUFFER, 2), 0.99)
+        locked_loss_est  = round((entry + target_price - 1.0) * shares, 4)
+        stage            = "BREAK_EVEN" if opposite_ask <= break_even_price else "ASK_FOK"
+
+        logger.info(
+            "BracketExecutor: 🛡 Settlement hedge firing [{}]  asset={}  "
+            "entry={:.4f}  momentum_now={:.4f}  opposite_ask={:.4f}  "
+            "target={:.4f}  break_even={:.4f}  shares={:.2f}  "
+            "est_locked_loss=${:.4f}  position_id={}",
+            stage, pos.asset, entry, momentum_ask, opposite_ask,
+            target_price, break_even_price, shares, locked_loss_est, pos.position_id,
+        )
+
+        pos.settlement_hedge_last_attempt_ts = now_ts
+
+        try:
+            result = await self._client.place_buy_order(
+                token_id=opposite_token_id,
+                price=target_price,
+                size=shares,
+                entry_style="FOLLOW_TAKER",
+            )
+        except Exception as exc:
+            logger.warning(
+                "BracketExecutor: settlement hedge order failed  asset={}  "
+                "target_price={:.4f}  stage={}  error={}  position_id={}",
+                pos.asset, target_price, stage, exc, pos.position_id,
+            )
+            self._audit({
+                "type": "SETTLEMENT_HEDGE_FAILED",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "entry_price": entry,
+                "momentum_ask": momentum_ask,
+                "target_price": target_price,
+                "break_even_price": break_even_price,
+                "stage": stage,
+                "shares": shares,
+                "error": str(exc),
+                "execution_mode": self.execution_mode,
+                "ts": now_ts,
+                "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+            })
+            return
+
+        fill_price = float(
+            result.get("average_fill_price")
+            or result.get("price")
+            or target_price
+        )
+        fill_size  = float(result.get("filled_size") or result.get("size") or 0.0)
+        status     = str(result.get("status") or "").upper()
+
+        if fill_size < 1e-6 or ("MATCHED" not in status and "FILLED" not in status):
+            logger.warning(
+                "BracketExecutor: settlement hedge FOK not filled — will retry  "
+                "asset={}  status={}  target_price={:.4f}  stage={}  position_id={}",
+                pos.asset, status, target_price, stage, pos.position_id,
+            )
+            self._audit({
+                "type": "SETTLEMENT_HEDGE_NOT_FILLED",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "status": status,
+                "target_price": target_price,
+                "break_even_price": break_even_price,
+                "stage": stage,
+                "shares": shares,
+                "execution_mode": self.execution_mode,
+                "ts": now_ts,
+                "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+            })
+            return
+
+        # ── Hedge filled — lock the bracket ───────────────────────────────
+        pos.settlement_hedge_triggered     = True
+        pos.settlement_hedge_fill_price    = fill_price
+        pos.settlement_hedge_filled_shares = fill_size
+
+        # Wire into Phase 2 fields so on_window_close BRACKET_COMPLETE
+        # settlement logic calculates PnL correctly (no code changes needed there).
+        pos.p2_fill_price           = fill_price
+        pos.p2_actual_filled_shares = fill_size
+        pos.p2_shares               = fill_size
+        pos.phase                   = BracketPhase.BRACKET_COMPLETE
+
+        locked_loss = round((entry + fill_price - 1.0) * min(shares, fill_size), 4)
+
+        logger.info(
+            "BracketExecutor: ✅ SETTLEMENT HEDGE LOCKED [{}]  asset={}  "
+            "entry={:.4f}  hedge={:.4f}  break_even={:.4f}  shares={:.2f}  "
+            "locked_loss=${:.4f}  (vs full loss ~${:.4f})  position_id={}",
+            stage, pos.asset, entry, fill_price, break_even_price, fill_size,
+            locked_loss, round(entry * shares, 4), pos.position_id,
+        )
+        self._audit({
+            "type": "SETTLEMENT_HEDGE_FILLED",
+            "position_id": pos.position_id,
+            "asset": pos.asset,
+            "momentum_side": pos.momentum_side,
+            "entry_price": entry,
+            "break_even_price": break_even_price,
+            "stage": stage,
+            "hedge_fill_price": fill_price,
+            "hedge_shares": fill_size,
+            "momentum_ask_at_trigger": momentum_ask,
+            "locked_loss_usd": locked_loss,
+            "full_loss_avoided_usd": round(entry * shares - locked_loss, 4),
+            "seconds_since_fill": round(now_ts - (pos.p1_filled_at or pos.opened_at), 1),
+            "execution_mode": self.execution_mode,
+            "ts": now_ts,
+            "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+        })
+
+    # ── BTC tick-lead helpers ───────────────────────────────────────────────
+
+    def _btc_consecutive_adverse_ticks(
+        self,
+        pos: "BracketPosition",
+        n_required: int = 3,
+        min_move_pct: float = 0.0001,
+    ) -> int:
+        """
+        Count the number of *consecutive* adverse BTC ticks at the tail of
+        pos.btc_tick_buffer.
+
+        "Adverse" means the BTC price is moving AGAINST the momentum_side trade:
+          • momentum_side == "YES" (we bet BTC goes UP)  → adverse = DOWN ticks
+          • momentum_side == "NO"  (we bet BTC goes DOWN) → adverse = UP ticks
+
+        A tick is considered adverse if it moved by at least min_move_pct from
+        the previous tick in the adverse direction.  A tick that barely moves
+        (< min_move_pct) is treated as neutral and breaks the adverse streak.
+
+        Returns:
+          int — number of consecutive adverse ticks at the END of the buffer.
+                Returns 0 if buffer has < 2 entries.
+                Returns n_required (or more) when the signal threshold is met.
+
+        Design notes:
+          • Uses only the tail of the buffer — older ticks are irrelevant.
+          • min_move_pct default (0.01%) filters Binance rounding noise.
+            At BTC = $85 000, 0.01% = $8.50 per tick — a genuine directional move.
+          • Called from _check_rescue_bracket (BTC early trigger) and _check_phase2
+            (BTC reversal trigger).  Both use the same buffer to avoid duplicating
+            tick storage.
+        """
+        buf = pos.btc_tick_buffer
+        if len(buf) < 2:
+            return 0
+
+        # Determine adverse direction for this position.
+        # YES trade: we profit if BTC goes up → adverse = BTC going DOWN
+        # NO trade:  we profit if BTC goes down → adverse = BTC going UP
+        adverse_is_down = pos.momentum_side == "YES"
+
+        consecutive = 0
+        # Walk backwards from the most recent tick
+        items = list(buf)  # snapshot (deque iteration is thread-safe but snapshot is clearer)
+        for i in range(len(items) - 1, 0, -1):
+            _ts_cur,  price_cur  = items[i]
+            _ts_prev, price_prev = items[i - 1]
+
+            if price_prev <= 0:
+                break  # guard against zero/uninitialised
+
+            move_pct = (price_cur - price_prev) / price_prev
+
+            if adverse_is_down:
+                # adverse = price went down
+                if move_pct < -min_move_pct:
+                    consecutive += 1
+                else:
+                    break  # streak broken (flat or up tick)
+            else:
+                # adverse = price went up
+                if move_pct > min_move_pct:
+                    consecutive += 1
+                else:
+                    break  # streak broken
+
+        return consecutive
+
+    def _btc_net_adverse_move(
+        self,
+        pos: "BracketPosition",
+        lookback_secs: float = 1.5,
+    ) -> float:
+        """
+        Return the net BTC price move (as a fraction) in the adverse direction
+        over the last *lookback_secs* seconds from pos.btc_tick_buffer.
+
+        Adverse means:
+          • momentum_side == "YES" → adverse = BTC went DOWN  → returns positive value
+          • momentum_side == "NO"  → adverse = BTC went UP    → returns positive value
+
+        Returns 0.0 if the buffer has fewer than 2 entries or the net move is
+        favourable / flat.
+        """
+        buf = list(pos.btc_tick_buffer)
+        if len(buf) < 2:
+            return 0.0
+
+        now_ts = time.time()
+        cutoff  = now_ts - lookback_secs
+
+        # Most-recent price
+        current_price = buf[-1][1]
+        if current_price <= 0:
+            return 0.0
+
+        # Find the oldest price within the lookback window
+        ref_price = 0.0
+        for ts, price in buf:
+            if ts >= cutoff and price > 0:
+                ref_price = price
+                break
+
+        if ref_price <= 0:
+            ref_price = buf[0][1]   # fall back to oldest entry in buffer
+        if ref_price <= 0:
+            return 0.0
+
+        net_pct = (current_price - ref_price) / ref_price   # positive = BTC UP
+
+        if pos.momentum_side == "NO":
+            # adverse = BTC went UP
+            return max(net_pct, 0.0)
+        else:
+            # adverse = BTC went DOWN
+            return max(-net_pct, 0.0)
+
+    # ── Rescue bracket ─────────────────────────────────────────────────────
+
+    async def _check_rescue_bracket(
+        self,
+        pos: BracketPosition,
+        yes_ask: float,
+        no_ask: float,
+    ) -> None:
+        """
+        Rescue bracket: when the momentum side falls rescue_trigger_drop_cents
+        below entry, buy the OPPOSITE side with USDC in tranches until balanced.
+
+        Design:
+          • Trigger: momentum_ask <= entry - rescue_trigger_drop_cents (default 4c)
+          • Action:  sweep opposite ask book, buying remaining_shares each attempt
+          • Stop:    when rescue_filled_shares >= p1_shares - 0.5 (fractional tolerance)
+          • Ceiling: opposite_ask must be <= rescue_max_no_price (default 0.65)
+            — prevents over-paying in extreme crashes while still completing the fill
+          • Retry:   every 2 seconds until balanced
+          • On completion: wire avg fill into p2 fields → BRACKET_COMPLETE
+            → on_window_close settlement handles PnL with no further code changes
+
+        Unlike settlement hedge (only fires when p1_sell_ready=False), rescue fires
+        any time after Phase 1 fill — it is the primary loss-capping mechanism.
+        Unlike hard exit (sells YES tokens, 60-90s delay), rescue buys NO with USDC
+        (immediate), then lets Polymarket settlement pay one side at $1/share.
+
+        Max loss = (p1_fill + avg_rescue_fill - 1.00) × rescued_shares
+        Example: YES@0.58 + NO@0.46 = 1.04 → max loss = $0.40 on 10 shares
+                 vs catastrophic hard exit at fill=0.03 → loss = $5.45
+        """
+        if pos.phase != BracketPhase.PHASE1_FILLED:
+            return
+        if pos.hard_exit_reason:
+            return  # hard exit already fired (terminal)
+
+        entry         = pos.p1_fill_price or pos.p1_price
+        momentum_ask  = yes_ask if pos.momentum_side == "YES" else no_ask
+        opposite_ask  = no_ask  if pos.momentum_side == "YES" else yes_ask
+        opposite_token_id = pos.p2_token_id
+
+        if momentum_ask <= 0 or opposite_ask <= 0 or not opposite_token_id:
+            return
+
+        # Config params (with safe defaults)
+        trigger_drop    = float(getattr(self._cfg, "rescue_trigger_drop_cents", 0.04) or 0.04)
+        max_opp_price   = float(getattr(self._cfg, "rescue_max_no_price", 0.65) or 0.65)
+        rescue_cooldown = 2.0
+
+        trigger_threshold = round(entry - trigger_drop, 4)
+
+        # ── BTC early rescue trigger ─────────────────────────────────────
+        # When btc_rescue_early_enabled=true we bypass the Polymarket
+        # confirmation window entirely when BTC shows N consecutive adverse
+        # ticks.  Because BTC leads Polymarket by 0.5-2s, firing here means
+        # we buy the opposite side while Polymarket still shows the cheap
+        # pre-reversal price — before the ask reprices upward.
+        #
+        # Safety guard — btc_rescue_min_hold_seconds (default 15s) prevents
+        # the early trigger from firing too soon after Phase 1 fill (avoids
+        # noise on the very first few ticks after entry).
+        #
+        # The flag btc_rescue_early_fired is set True to prevent this block
+        # from re-running on subsequent ticks once rescue_triggered is set.
+        if (
+            not pos.rescue_triggered
+            and not pos.btc_rescue_early_fired
+            and bool(getattr(self._cfg, "btc_rescue_early_enabled", False))
+        ):
+            min_hold      = float(getattr(self._cfg, "btc_rescue_min_hold_seconds", 15.0) or 15.0)
+            lookback_secs = float(getattr(self._cfg, "btc_rescue_lookback_seconds", 1.5) or 1.5)
+            min_net_move  = float(getattr(self._cfg, "btc_rescue_min_net_move_pct", 0.0008) or 0.0008)
+            held_secs     = time.time() - pos.p1_filled_at if pos.p1_filled_at > 0 else 0.0
+            net_adv_move  = self._btc_net_adverse_move(pos, lookback_secs=lookback_secs)
+
+            if held_secs >= min_hold and net_adv_move >= min_net_move:
+                # BTC has moved adversely by min_net_move% in the last lookback_secs.
+                # Fire rescue NOW — before Polymarket has had time to reprice.
+                # BTC leads Polymarket by 0.5-2s so opposite_ask is still at the
+                # cheap pre-reprice price.  Net-move check is robust to choppy ticks
+                # (unlike consecutive-tick check which breaks on any neutral tick).
+                pos.rescue_triggered       = True
+                pos.btc_rescue_early_fired = True
+                now_ts = time.time()
+                pos.rescue_triggered_at    = now_ts
+                logger.info(
+                    "BracketExecutor: ⚡ BTC EARLY RESCUE — net BTC adverse move {:.4%}  "
+                    "asset={}  entry={:.4f}  momentum_now={:.4f}  "
+                    "opposite_ask={:.4f}  held={:.1f}s  position_id={}",
+                    net_adv_move, pos.asset, entry, momentum_ask,
+                    opposite_ask, held_secs, pos.position_id,
+                )
+                self._audit({
+                    "type": "RESCUE_TRIGGERED_BTC_EARLY",
+                    "position_id": pos.position_id,
+                    "asset": pos.asset,
+                    "entry_price": entry,
+                    "momentum_ask": round(momentum_ask, 4),
+                    "trigger_threshold": round(trigger_threshold, 4),
+                    "opposite_ask": round(opposite_ask, 4),
+                    "btc_net_adverse_move_pct": round(net_adv_move * 100, 4),
+                    "btc_lookback_secs": lookback_secs,
+                    "held_seconds": round(held_secs, 1),
+                    "p1_shares": pos.p1_shares,
+                    "execution_mode": self.execution_mode,
+                    "ts": now_ts,
+                    "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+                })
+
+        # ── Check / set trigger (with confirmation window) ───────────────
+        # Price must stay below the threshold for rescue_confirm_seconds before
+        # we actually start buying. This filters out brief noise bounces that
+        # recover on their own — like a 12s dip on a correct-direction trade.
+        confirm_secs = float(getattr(self._cfg, "rescue_confirm_seconds", 20.0) or 20.0)
+        now_ts = time.time()
+
+        if not pos.rescue_triggered:
+            if momentum_ask > trigger_threshold:
+                # Price recovered above threshold — reset confirmation clock
+                pos.rescue_threshold_hit_at = 0.0
+                return
+            # Price is at or below threshold
+            if pos.rescue_threshold_hit_at <= 0:
+                gap_below_trigger = trigger_threshold - momentum_ask
+                if gap_below_trigger > 0.03:
+                    # Already 3c+ past trigger on first detection — market clearly broken.
+                    # Backdate the clock so confirmation is satisfied on the very next tick.
+                    # Avoids 1s wait while price crashes further (e.g. sudden 10c jump).
+                    pos.rescue_threshold_hit_at = now_ts - confirm_secs
+                    logger.info(
+                        "BracketExecutor: ⏱ RESCUE deep cross — instant confirm  "
+                        "asset={}  entry={:.4f}  momentum_now={:.4f}  trigger={:.4f}  "
+                        "gap={:.2f}c  position_id={}",
+                        pos.asset, entry, momentum_ask, trigger_threshold,
+                        gap_below_trigger * 100, pos.position_id,
+                    )
+                else:
+                    # Just crossed — start normal confirmation clock
+                    pos.rescue_threshold_hit_at = now_ts
+                    logger.info(
+                        "BracketExecutor: ⏱ RESCUE threshold crossed — confirming for {:.0f}s  "
+                        "asset={}  entry={:.4f}  momentum_now={:.4f}  trigger={:.4f}  position_id={}",
+                        confirm_secs, pos.asset, entry, momentum_ask, trigger_threshold, pos.position_id,
+                    )
+                return
+            # Check if price has stayed below threshold long enough
+            elapsed = now_ts - pos.rescue_threshold_hit_at
+            if elapsed < confirm_secs:
+                return  # still confirming — wait
+            # Confirmed: price stayed below threshold for confirm_secs
+            pos.rescue_triggered    = True
+            pos.rescue_triggered_at = now_ts
+            logger.info(
+                "BracketExecutor: 🚨 RESCUE confirmed  asset={}  "
+                "entry={:.4f}  momentum_now={:.4f}  trigger={:.4f}  "
+                "opposite_ask={:.4f}  held_below_trigger={:.1f}s  position_id={}",
+                pos.asset, entry, momentum_ask, trigger_threshold,
+                opposite_ask, elapsed, pos.position_id,
+            )
+            self._audit({
+                "type": "RESCUE_TRIGGERED",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "entry_price": entry,
+                "momentum_ask": round(momentum_ask, 4),
+                "trigger_threshold": round(trigger_threshold, 4),
+                "opposite_ask": round(opposite_ask, 4),
+                "p1_shares": pos.p1_shares,
+                "seconds_below_trigger": round(elapsed, 1),
+                "execution_mode": self.execution_mode,
+                "ts": now_ts,
+                "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+            })
+
+        # ── Already triggered — check how many more shares we need ───────
+        shares_needed = pos.p1_shares - pos.rescue_filled_shares
+        if shares_needed < 0.5:
+            # Balanced within tolerance — should have transitioned already
+            return
+
+        # Price ceiling: if opposite side is too expensive, wait (retry next tick)
+        if opposite_ask > max_opp_price:
+            logger.debug(
+                "BracketExecutor: rescue waiting — opposite price above ceiling  "
+                "asset={}  opposite_ask={:.4f}  ceiling={:.4f}  position_id={}",
+                pos.asset, opposite_ask, max_opp_price, pos.position_id,
+            )
+            return
+
+        # Cooldown between attempts
+        now_ts = time.time()
+        if pos.rescue_last_attempt_ts > 0 and (now_ts - pos.rescue_last_attempt_ts) < rescue_cooldown:
+            return
+
+        # Minimum notional check (Polymarket $1 minimum)
+        min_notional = float(getattr(self._cfg, "min_order_notional_usd", 1.0) or 1.0)
+        notional = round(shares_needed * opposite_ask, 4)
+        if notional < min_notional:
+            logger.debug(
+                "BracketExecutor: rescue waiting — notional below minimum  "
+                "asset={}  notional={:.4f}  min={:.2f}  position_id={}",
+                pos.asset, notional, min_notional, pos.position_id,
+            )
+            return
+
+        pos.rescue_last_attempt_ts = now_ts
+
+        # FAK sweep: submit limit at the rescue ceiling (rescue_max_no_price).
+        # FOLLOW_TAKER fills at the actual best ask (not the ceiling price) — so
+        # we pay the real market price, not 0.65. Submitting at the ceiling means
+        # the order never fails due to price mismatch: one shot, fills immediately
+        # at whatever the book offers up to the ceiling. Eliminates the 2-second
+        # FOK retry gap that was adding 3-8c extra cost per rescue.
+        target_price = min(round(max_opp_price, 2), 0.99)
+
+        logger.info(
+            "BracketExecutor: 🛡 Rescue buying opposite  asset={}  "
+            "entry={:.4f}  opposite_ask={:.4f}  target={:.4f}  "
+            "shares_needed={:.2f}  already_rescued={:.2f}  position_id={}",
+            pos.asset, entry, opposite_ask, target_price,
+            shares_needed, pos.rescue_filled_shares, pos.position_id,
+        )
+
+        try:
+            result = await self._client.place_buy_order(
+                token_id=opposite_token_id,
+                price=target_price,
+                size=shares_needed,
+                entry_style="FOLLOW_TAKER",
+            )
+        except Exception as exc:
+            logger.warning(
+                "BracketExecutor: rescue buy failed — will retry  "
+                "asset={}  target_price={:.4f}  error={}  position_id={}",
+                pos.asset, target_price, exc, pos.position_id,
+            )
+            self._audit({
+                "type": "RESCUE_BUY_FAILED",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "target_price": target_price,
+                "shares_needed": round(shares_needed, 4),
+                "error": str(exc),
+                "execution_mode": self.execution_mode,
+                "ts": now_ts,
+                "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+            })
+            return
+
+        fill_price = float(
+            result.get("average_fill_price")
+            or result.get("price")
+            or target_price
+        )
+        fill_size  = float(result.get("filled_size") or result.get("size") or 0.0)
+        status     = str(result.get("status") or "").upper()
+
+        if fill_size < 1e-6 or ("MATCHED" not in status and "FILLED" not in status):
+            logger.warning(
+                "BracketExecutor: rescue FOK not filled — will retry  "
+                "asset={}  status={}  target={:.4f}  position_id={}",
+                pos.asset, status, target_price, pos.position_id,
+            )
+            self._audit({
+                "type": "RESCUE_BUY_NOT_FILLED",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "target_price": target_price,
+                "shares_needed": round(shares_needed, 4),
+                "status": status,
+                "execution_mode": self.execution_mode,
+                "ts": now_ts,
+                "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+            })
+            return
+
+        # ── Fill succeeded — accumulate ───────────────────────────────────
+        pos.rescue_filled_shares += fill_size
+        pos.rescue_weighted_cost += fill_price * fill_size
+
+        self._audit({
+            "type": "RESCUE_BUY_FILLED",
+            "position_id": pos.position_id,
+            "asset": pos.asset,
+            "fill_price": round(fill_price, 4),
+            "fill_shares": round(fill_size, 4),
+            "total_rescued": round(pos.rescue_filled_shares, 4),
+            "target_shares": pos.p1_shares,
+            "remaining": round(max(0.0, pos.p1_shares - pos.rescue_filled_shares), 4),
+            "execution_mode": self.execution_mode,
+            "ts": now_ts,
+            "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+        })
+
+        logger.info(
+            "BracketExecutor: ✅ Rescue fill  asset={}  "
+            "fill={:.4f}  shares={:.2f}  total_rescued={:.2f}/{:.2f}  position_id={}",
+            pos.asset, fill_price, fill_size,
+            pos.rescue_filled_shares, pos.p1_shares, pos.position_id,
+        )
+
+        # ── Check if balanced → lock the bracket ─────────────────────────
+        if pos.rescue_filled_shares >= pos.p1_shares - 0.5:
+            avg_rescue_price   = pos.rescue_weighted_cost / pos.rescue_filled_shares
+            max_loss_per_share = round(entry + avg_rescue_price - 1.0, 4)
+
+            logger.info(
+                "BracketExecutor: 🔒 RESCUE COMPLETE — bracket locked  asset={}  "
+                "entry={:.4f}  avg_rescue={:.4f}  bracket_cost={:.4f}  "
+                "max_loss_per_share={:.4f}  shares={:.2f}  position_id={}",
+                pos.asset, entry, avg_rescue_price,
+                round(entry + avg_rescue_price, 4), max_loss_per_share,
+                pos.rescue_filled_shares, pos.position_id,
+            )
+
+            # Wire into Phase 2 fields so on_window_close BRACKET_COMPLETE
+            # settlement logic calculates PnL correctly (no changes needed there).
+            pos.p2_fill_price           = round(avg_rescue_price, 4)
+            pos.p2_actual_filled_shares = pos.rescue_filled_shares
+            pos.p2_shares               = pos.rescue_filled_shares
+            pos.phase                   = BracketPhase.BRACKET_COMPLETE
+            pos.rescue_filled_at        = now_ts
+
+            self._audit({
+                "type": "RESCUE_COMPLETE",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "entry_price": entry,
+                "avg_rescue_price": round(avg_rescue_price, 4),
+                "bracket_cost": round(entry + avg_rescue_price, 4),
+                "max_loss_per_share": max_loss_per_share,
+                "p1_cost_usd": round(entry * pos.p1_shares, 4),
+                "rescue_cost_usd": round(pos.rescue_weighted_cost, 4),
+                "p1_shares": pos.p1_shares,
+                "rescued_shares": round(pos.rescue_filled_shares, 4),
+                "execution_mode": self.execution_mode,
+                "ts": now_ts,
+                "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+            })
 
     async def _check_hard_exit(
         self,
@@ -1907,8 +2741,16 @@ class BracketExecutor:
             )
             if not (_stop_hit or _final):
                 return  # resting order is fine — no hard exit needed this tick
-            # Stop conditions are met: cancel resting order, then fall through
-            # to the normal hard exit sell as if we're back to PHASE1_FILLED.
+            # Stop conditions are met — but don't cancel the resting P2 if we
+            # can't sell P1 yet (settlement window still active).  Cancelling
+            # the resting order while unable to sell leaves the position
+            # completely unprotected: the P2 GTC might fill on a recovery that
+            # happens after the 120-second window clears, locking the bracket.
+            # (c24cd6a4 / 1acbf153: hard exit cancelled resting P2 at T=94s,
+            # could not sell P1, position then exited via SHALLOW_REVERSAL at -$2.27/-$2.58.)
+            if not pos.p1_sell_ready:
+                return  # keep resting P2 alive — settlement window not cleared
+            # Cancel resting order, then fall through to the normal hard exit sell.
             logger.info(
                 "BracketExecutor: hard exit cancelling resting P2 order  "
                 "asset={}  order_id={}  mark={:.4f}  stop={:.4f}  position_id={}",
@@ -2020,6 +2862,19 @@ class BracketExecutor:
             return
 
         if not (stop_hit or final_window_loss):
+            return
+
+        # Block hard exit until Polygon token settlement is confirmed.
+        # Attempting sells before the token is credited always fails with
+        # "not enough balance / allowance". The background poller sets
+        # p1_sell_ready once visible. After _SETTLEMENT_POLL_TIMEOUT_SECONDS
+        # the poller sets it anyway so we can still attempt blind sells.
+        if not pos.p1_sell_ready:
+            logger.debug(
+                "BracketExecutor: hard exit suppressed — token not settled yet  "
+                "asset={}  mark={:.4f}  position_id={}",
+                pos.asset, mark, pos.position_id,
+            )
             return
 
         if final_window_loss and not stop_hit:
@@ -2426,6 +3281,12 @@ class BracketExecutor:
             "entry_price": entry,
             "actual_pnl_usd": pos.actual_pnl_usd,
             "phase_after": pos.phase.value,
+            "seconds_held": round(time.time() - (pos.p1_filled_at or pos.opened_at), 1),
+            "seconds_to_window_close": round(pos.window_close_ts - time.time(), 1),
+            "signal_lag_gap": pos.signal_lag_gap,
+            "signal_chop_score": pos.signal_chop_score,
+            "signal_asset_move_pct": round(pos.signal_asset_move_pct * 100, 5),
+            "signal_minutes_remaining": pos.signal_minutes_remaining,
             "execution_mode": self.execution_mode,
         })
 
@@ -2515,6 +3376,9 @@ class BracketExecutor:
         if pos.safe_opposite_price <= 0:
             return
         if pos.phase2_tightened:
+            return
+        # Block sells until Polygon token settlement is confirmed.
+        if not pos.p1_sell_ready:
             return
 
         threshold = float(
@@ -2613,6 +3477,12 @@ class BracketExecutor:
                 "fill_price": fill_price,
                 "shares": filled_shares,
                 "actual_pnl_usd": pnl,
+                "seconds_held": round(time.time() - (pos.p1_filled_at or pos.opened_at), 1),
+                "seconds_to_window_close": round(pos.window_close_ts - time.time(), 1),
+                "signal_lag_gap": pos.signal_lag_gap,
+                "signal_chop_score": pos.signal_chop_score,
+                "signal_asset_move_pct": round(pos.signal_asset_move_pct * 100, 5),
+                "signal_minutes_remaining": pos.signal_minutes_remaining,
                 "execution_mode": self.execution_mode,
             })
             logger.info(
@@ -2624,6 +3494,172 @@ class BracketExecutor:
             logger.warning(
                 "BracketExecutor: shallow reversal sell ALL ATTEMPTS FAILED — "
                 "hard exit remains as backstop  asset={}  position_id={}",
+                pos.asset, pos.position_id,
+            )
+
+    # ── Layer 2: Reversal exit — armed threshold crossback ────────────────
+
+    async def _check_reversal_exit(
+        self,
+        pos: BracketPosition,
+        yes_ask: float,
+        no_ask: float,
+        *,
+        yes_bid: float = 0.0,
+        no_bid: float = 0.0,
+    ) -> None:
+        """
+        Sell P1 immediately when momentum crosses back below the armed threshold.
+
+        Once Phase 2 has been armed (safe_y reached) — or tightened to ideal_y —
+        the P1 reversal threshold is:
+
+            p1_reversal_threshold = 1 - safe_opposite_price
+
+        Example for a NO bet filled at 0.59:
+          • safe_y arms when NO rises to ~0.63  → safe_opposite_price = 0.37
+            → p1_reversal_threshold = 0.63
+          • If ideal_y tightens to NO 0.68      → safe_opposite_price = 0.32
+            → p1_reversal_threshold = 0.68  (ratchets up with momentum)
+
+        Trigger: momentum_ask ≤ p1_reversal_threshold - reversal_exit_buffer
+
+        A small buffer (default 0.01) is required before firing to protect
+        against noise on positions with thin gaps above the threshold.
+
+        Fires in PHASE1_FILLED (after arming, before breach) and
+        PHASE2_PENDING (resting P2 order live).  In the latter case the
+        resting GTC order is cancelled before P1 is sold.
+
+        Hard exit remains as backstop if FAK finds no liquidity.
+        """
+        if pos.hard_exit_reason or pos.early_exit_partial_reason:
+            return
+        if pos.safe_opposite_price <= 0:
+            return  # not armed yet
+        # Block sells until Polygon token settlement is confirmed.
+        if not pos.p1_sell_ready:
+            return
+
+        momentum_ask = yes_ask if pos.momentum_side == "YES" else no_ask
+        momentum_bid = yes_bid if pos.momentum_side == "YES" else no_bid
+        if momentum_ask <= 0:
+            return
+
+        # p1_reversal_threshold: P1 token price at time of arming/tightening.
+        # safe_opposite_price is auto-tightened when ideal_y is reached, so
+        # this always reflects the highest confirmed momentum level.
+        p1_reversal_threshold = round(1.0 - pos.safe_opposite_price, 6)
+
+        # Small buffer below threshold — avoids noise on thin-gap positions.
+        reversal_exit_buffer = float(
+            getattr(self._cfg, "reversal_exit_buffer", 0.01) or 0.01
+        )
+        trigger_price = round(p1_reversal_threshold - reversal_exit_buffer, 6)
+
+        if momentum_ask > trigger_price:
+            return  # reversal not confirmed yet
+
+        # Respect minimum hold time (same guard as crossback/shallow reversal).
+        seconds_since_fill = time.time() - (pos.p1_filled_at or pos.opened_at)
+        crossback_hold = float(getattr(self._cfg, "crossback_min_hold_seconds", 1.0) or 1.0)
+        if seconds_since_fill < max(0.5, crossback_hold):
+            return
+
+        entry = pos.p1_fill_price or pos.p1_price
+        logger.info(
+            "BracketExecutor: ▶ Reversal exit triggered  asset={}  entry={:.4f}  "
+            "arm_threshold={:.4f}  trigger={:.4f}  now={:.4f}  tightened={}  position_id={}",
+            pos.asset, entry, p1_reversal_threshold, trigger_price,
+            momentum_ask, pos.phase2_tightened, pos.position_id,
+        )
+
+        # Cancel any live Phase 2 resting GTC order before selling P1.
+        if pos.p2_resting_order_id:
+            logger.info(
+                "BracketExecutor: reversal exit cancelling resting P2  "
+                "asset={}  order_id={}  position_id={}",
+                pos.asset, pos.p2_resting_order_id, pos.position_id,
+            )
+            await self._cancel_resting_p2_and_reconcile(pos, "reversal_exit")
+            if pos.phase == BracketPhase.BRACKET_COMPLETE:
+                # Race: P2 filled just before cancel — bracket locked, skip P1 sell.
+                return
+
+        # Refresh token sell allowance before FAK.
+        ensure_allowance = getattr(self._client, "ensure_token_sell_allowance", None)
+        if callable(ensure_allowance):
+            try:
+                await ensure_allowance(pos.p1_token_id)
+            except Exception as exc:
+                logger.warning(
+                    "BracketExecutor: reversal exit allowance refresh failed — "
+                    "proceeding anyway  asset={}  token={}  error={}  position_id={}",
+                    pos.asset, pos.p1_token_id, exc, pos.position_id,
+                )
+
+        # FAK sweep — floor is just below entry so we never sell for less than
+        # we paid (aside from taker fees).
+        entry_floor = round(max(0.01, entry - 0.02), 2)
+        dust_shares = float(getattr(self._cfg, "hard_exit_dust_shares", 0.5))
+
+        filled_shares, fill_price_avg, remaining_shares = await self._sweep_book_sell(
+            token_id=pos.p1_token_id,
+            shares=pos.p1_shares,
+            position_id=pos.position_id,
+            asset=pos.asset,
+            client_order_id_prefix=f"{pos.position_id}-rev",
+            dust_shares=dust_shares,
+            fallback_floor=entry_floor,
+        )
+
+        if filled_shares > 0:
+            fill_price = fill_price_avg
+            entry_cost    = entry      * (1.0 + taker_fee(entry,      category="crypto price"))
+            exit_proceeds = fill_price * (1.0 - taker_fee(fill_price, category="crypto price"))
+            pnl = round((exit_proceeds - entry_cost) * filled_shares, 4)
+
+            pos.hard_exit_filled_shares = filled_shares
+            pos.hard_exit_fill_price    = fill_price
+            pos.actual_pnl_usd          = pnl
+
+            if remaining_shares <= dust_shares + 1e-6:
+                pos.phase            = BracketPhase.HARD_EXITED
+                pos.hard_exit_reason = "REVERSAL_EXIT"
+                pos.p1_shares        = 0.0
+                pos.closed_at        = time.time()
+            else:
+                pos.p1_shares = remaining_shares
+                pos.early_exit_partial_reason = "REVERSAL_EXIT_PARTIAL"
+                logger.info(
+                    "BracketExecutor: reversal exit partial fill — hard exit handles "
+                    "remaining  asset={}  filled={:.3f}  remaining={:.3f}  position_id={}",
+                    pos.asset, filled_shares, remaining_shares, pos.position_id,
+                )
+
+            self._audit({
+                "type": "REVERSAL_EXIT",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "entry_price": entry,
+                "p1_reversal_threshold": p1_reversal_threshold,
+                "trigger_price": trigger_price,
+                "momentum_price_at_exit": round(momentum_ask, 4),
+                "fill_price": round(fill_price, 6),
+                "shares": filled_shares,
+                "actual_pnl_usd": pnl,
+                "was_tightened": pos.phase2_tightened,
+                "execution_mode": self.execution_mode,
+            })
+            logger.info(
+                "BracketExecutor: ✅ Reversal exit filled  asset={}  "
+                "fill={:.4f}  entry={:.4f}  pnl=${:.4f}  shares={:.2f}  position_id={}",
+                pos.asset, fill_price, entry, pnl, filled_shares, pos.position_id,
+            )
+        else:
+            logger.warning(
+                "BracketExecutor: reversal exit NO FILL — hard exit remains as backstop  "
+                "asset={}  position_id={}",
                 pos.asset, pos.position_id,
             )
 
@@ -2657,6 +3693,11 @@ class BracketExecutor:
             return
         # Only fires when Phase 2 was NEVER armed
         if pos.safe_opposite_price > 0:
+            return
+        # Block sells until Polygon token settlement is confirmed (typically ~90-120s).
+        # Attempting sells before the token is credited always fails with
+        # "not enough balance / allowance" and just wastes API calls.
+        if not pos.p1_sell_ready:
             return
 
         buffer = float(
@@ -2720,7 +3761,7 @@ class BracketExecutor:
             asset=pos.asset,
             client_order_id_prefix=f"{pos.position_id}-cb",
             dust_shares=dust_shares,
-            fallback_floor=round(max(0.01, start_price - 0.15), 2),
+            fallback_floor=round(max(0.01, start_price - 0.03), 2),  # tightened from -0.15 — sweep max 3c below trigger; hard exit handles remaining shares
         )
 
         if filled_shares > 0:
@@ -2760,7 +3801,14 @@ class BracketExecutor:
                 "buffer_used": buffer,
                 "fill_price": fill_price,
                 "shares": filled_shares,
+                "remaining_shares": remaining_shares,
                 "actual_pnl_usd": pnl,
+                "seconds_held": round(time.time() - (pos.p1_filled_at or pos.opened_at), 1),
+                "seconds_to_window_close": round(pos.window_close_ts - time.time(), 1),
+                "signal_lag_gap": pos.signal_lag_gap,
+                "signal_chop_score": pos.signal_chop_score,
+                "signal_asset_move_pct": round(pos.signal_asset_move_pct * 100, 5),
+                "signal_minutes_remaining": pos.signal_minutes_remaining,
                 "execution_mode": self.execution_mode,
             })
             logger.info(
@@ -2913,9 +3961,129 @@ class BracketExecutor:
                 "net_margin": round(net_margin, 6),
             })
 
+        # ── OG peak-reversal mode (user design) ──────────────────────────────
+        # When enabled: do NOT buy on breach.  Instead track YES peak and only
+        # buy opposite when YES falls phase2_peak_reversal_cents from its peak.
+        # This lets profitable runs extend to 0.80-0.99 instead of locking at 0.63.
+        # Pattern: arm at safe_y → tighten at ideal_y → buy on first reversal from peak.
+        if bool(getattr(self._cfg, "phase2_peak_reversal_mode", False)):
+            momentum_ask_now = yes_ask if pos.momentum_side == "YES" else no_ask
+            peak_reversal_cents = float(
+                getattr(self._cfg, "phase2_peak_reversal_cents", 0.03) or 0.03
+            )
+            fell_from_peak = pos.peak_momentum_price - momentum_ask_now
+
+            # ── BTC-lead Phase 2 early reversal ──────────────────────────
+            # When btc_phase2_reversal_enabled=true AND peak_reversal_mode is on:
+            # Fire Phase 2 as soon as BTC shows N consecutive adverse ticks,
+            # BEFORE Polymarket reprices.  This catches V-shape single-poll
+            # reversals (e.g. NO goes 0.71→0.46 in one 200ms tick) where the
+            # normal fell_from_peak check fires at the already-crashed price.
+            #
+            # Requirements before firing:
+            #   1. Phase 2 armed (safe_opposite_price > 0 and peak > 0)
+            #   2. net_margin is already profitable (we're in the profit zone)
+            #   3. Opposite side is within the profitable ceiling
+            #   4. N consecutive adverse BTC ticks confirmed
+            #   5. Not already attempted/fired
+            if (
+                not pos.btc_phase2_reversal_fired
+                and bool(getattr(self._cfg, "btc_phase2_reversal_enabled", False))
+                and pos.safe_opposite_price > 0          # Phase 2 is armed
+                and pos.peak_momentum_price > 0          # we've seen a momentum peak
+                and net_margin >= min_locked_profit       # profitable entry
+                and not pos.p2_resting_order_id
+                and pos.p2_last_attempt_ts <= 0
+            ):
+                btc_p2_n   = int(getattr(self._cfg, "btc_phase2_consecutive_ticks", 3) or 3)
+                btc_p2_pct = float(getattr(self._cfg, "btc_phase2_tick_min_move_pct", 0.0001) or 0.0001)
+                btc_adv    = self._btc_consecutive_adverse_ticks(pos, n_required=btc_p2_n, min_move_pct=btc_p2_pct)
+
+                if btc_adv >= btc_p2_n:
+                    pos.btc_phase2_reversal_fired = True
+                    logger.info(
+                        "BracketExecutor: ⚡ BTC PHASE2 EARLY REVERSAL — {} adverse BTC ticks  "
+                        "asset={}  peak={:.4f}  now={:.4f}  fell={:.4f}c  safe_y={:.4f}  "
+                        "tightened={}  opp_ask={:.4f}  net_margin={:.4f}  position_id={}",
+                        btc_adv, pos.asset, pos.peak_momentum_price, momentum_ask_now,
+                        fell_from_peak, pos.safe_opposite_price,
+                        pos.phase2_tightened, y_price, net_margin, pos.position_id,
+                    )
+                    self._audit({
+                        "type": "PHASE2_BTC_EARLY_REVERSAL",
+                        "position_id": pos.position_id,
+                        "asset": pos.asset,
+                        "peak_momentum_price": round(pos.peak_momentum_price, 4),
+                        "momentum_now": round(momentum_ask_now, 4),
+                        "fell_from_peak": round(fell_from_peak, 4),
+                        "adverse_btc_ticks": btc_adv,
+                        "safe_y": round(pos.safe_opposite_price, 4),
+                        "was_tightened": pos.phase2_tightened,
+                        "opp_ask": round(y_price, 4),
+                        "net_margin": round(net_margin, 4),
+                        "ts": time.time(),
+                        "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+                    })
+                    await self._place_phase2(pos, y_price, profitable_y_ceiling)
+                    return  # don't fall through to normal peak-reversal check
+
+            # ── Normal Polymarket-based peak-reversal check ───────────────
+            if (
+                pos.peak_momentum_price > 0
+                and fell_from_peak >= peak_reversal_cents
+                and net_margin >= min_locked_profit
+                and not pos.p2_resting_order_id      # only fire once
+                and pos.p2_last_attempt_ts <= 0      # not already attempted
+            ):
+                logger.info(
+                    "BracketExecutor: 🔄 Phase 2 peak reversal!  asset={}  "
+                    "peak={:.4f}  now={:.4f}  fell={:.4f}c  safe_y={:.4f}  "
+                    "tightened={}  net_margin={:.4f}  position_id={}",
+                    pos.asset, pos.peak_momentum_price, momentum_ask_now,
+                    fell_from_peak, pos.safe_opposite_price,
+                    pos.phase2_tightened, net_margin, pos.position_id,
+                )
+                self._audit({
+                    "type": "PHASE2_PEAK_REVERSAL",
+                    "position_id": pos.position_id,
+                    "asset": pos.asset,
+                    "peak_momentum_price": round(pos.peak_momentum_price, 4),
+                    "momentum_now": round(momentum_ask_now, 4),
+                    "fell_from_peak": round(fell_from_peak, 4),
+                    "safe_y": round(pos.safe_opposite_price, 4),
+                    "was_tightened": pos.phase2_tightened,
+                    "net_margin": round(net_margin, 4),
+                })
+                await self._place_phase2(pos, y_price, profitable_y_ceiling)
+            return  # skip resting-limit / FOK-reclaim paths entirely
+
         # Require continuation below the remembered safe level before we count
         # a reclaim as meaningful.
         breached_safe = pos.min_opposite_price <= safe_price - reversal
+        is_resting_mode = bool(getattr(self._cfg, "phase2_resting_limit_enabled", False))
+
+        # Resting limit path: post GTC on first breach — cannot use
+        # `not pos.dipped_below_safe_price` because the TIGHTEN step
+        # pre-sets that flag.  Use `not pos.p2_resting_order_id` to
+        # guard against duplicate postings.
+        if breached_safe and is_resting_mode and not pos.p2_resting_order_id:
+            logger.info(
+                "BracketExecutor: Phase 2 continuation confirmed  asset={}  "
+                "safe_y={:.4f}  floor_now={:.4f}  position_id={}",
+                pos.asset, safe_price, pos.min_opposite_price, pos.position_id,
+            )
+            pos.p2_breach_ts = time.time()
+            self._audit({
+                "type": "PHASE2_SAFE_BREACHED",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "safe_opposite_price": safe_price,
+                "y_price": round(pos.min_opposite_price, 6),
+            })
+            pos.dipped_below_safe_price = True
+            await self._post_phase2_resting_order(pos, safe_price)
+            return
+
         if breached_safe and not pos.dipped_below_safe_price:
             logger.info(
                 "BracketExecutor: Phase 2 continuation confirmed  asset={}  "
@@ -2930,13 +4098,6 @@ class BracketExecutor:
                 "safe_opposite_price": safe_price,
                 "y_price": round(pos.min_opposite_price, 6),
             })
-            # Resting limit path: post a GTC buy at safe_y immediately on first
-            # breach.  The exchange fills it passively when price recovers —
-            # no reactive tick-timing required.
-            if bool(getattr(self._cfg, "phase2_resting_limit_enabled", False)):
-                pos.dipped_below_safe_price = True  # set before async call
-                await self._post_phase2_resting_order(pos, safe_price)
-                return
         # Preserve breach confirmation across the tighten event.  When tighten
         # fires (y2 reached), dipped_below_safe_price is forced True above
         # because the price was already below the old y1 anchor.  The
@@ -2949,6 +4110,13 @@ class BracketExecutor:
             return
 
         if not pos.dipped_below_safe_price:
+            return
+
+        # In resting-limit mode the GTC order owns Phase 2 placement.
+        # The BREACH path above posts the resting order and returns; the FOK
+        # reclaim trigger must be suppressed so we don't accidentally place an
+        # immediate FOK buy on the same tick that tighten sets dipped=True.
+        if bool(getattr(self._cfg, "phase2_resting_limit_enabled", False)):
             return
 
         # Cooldown gate (after tracking safe-level state)
@@ -2997,6 +4165,12 @@ class BracketExecutor:
         entry_style = self._cfg.phase2_entry_style
         shares = pos.p1_shares   # symmetric sizing matches both legs
 
+        # Polymarket enforces a $1 minimum notional per order.
+        # Phase 2 buys the opposite side at a low price (e.g. 0.31) — with
+        # 2 shares that's only $0.62, which is rejected.  Skip Phase 2 and
+        # fall back to Phase 1 exit logic (reversal exit / hard exit) instead.
+        _p2_min_notional = float(getattr(self._cfg, "min_order_notional_usd", 1.0) or 1.0)
+
         # Build attempt price list: base price (with latency buffer), then one
         # retry at the FOK ceiling.
         #
@@ -3017,6 +4191,32 @@ class BracketExecutor:
             retry_price = round(min(y_price + fok_slippage, fok_ceiling, 0.99), 4)
             if retry_price >= base_price + 0.005:  # meaningful headroom (≥ half a cent)
                 attempt_prices.append(retry_price)
+
+        # Filter out prices where notional (shares × price) is below Polymarket's
+        # $1 minimum — those orders will always be rejected with "invalid amount".
+        attempt_prices = [
+            p for p in attempt_prices
+            if round(shares * p, 4) >= _p2_min_notional
+        ]
+        if not attempt_prices:
+            logger.warning(
+                "BracketExecutor: Phase 2 skipped — all prices below $1 notional floor  "
+                "asset={}  shares={:.1f}  base_price={:.4f}  position_id={}",
+                pos.asset, shares, base_price, pos.position_id,
+            )
+            self._audit({
+                "type": "PHASE2_SKIPPED_NOTIONAL",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "reason": f"shares × price = {round(shares * base_price, 4):.4f} < min_notional {_p2_min_notional}",
+                "shares": shares,
+                "base_price": base_price,
+                "min_notional": _p2_min_notional,
+                "ts": time.time(),
+                "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+            })
+            pos.phase = BracketPhase.PHASE1_FILLED   # un-pend so exits still work
+            return
 
         for attempt_idx, entry_price in enumerate(attempt_prices):
             is_retry = attempt_idx > 0
@@ -3479,6 +4679,10 @@ class BracketExecutor:
                     pos.actual_pnl_usd, pos.position_id,
                 )
 
+            _original_bet_correct = (
+                (pos.momentum_side == "YES" and pos.outcome == "YES_WINS")
+                or (pos.momentum_side == "NO"  and pos.outcome == "NO_WINS")
+            ) if pos.outcome not in ("", "UNKNOWN") else None
             self._audit({
                 "type": "POSITION_SETTLED",
                 "position_id": pos.position_id,
@@ -3495,6 +4699,8 @@ class BracketExecutor:
                 "p2_fill_price": pos.p2_fill_price,
                 "p2_partial_filled_shares": pos.p2_partial_filled_shares,
                 "p2_partial_fill_price":    pos.p2_partial_fill_price,
+                "confidence_score": pos.confidence_score,
+                "original_bet_correct": _original_bet_correct,
             })
             self._store_window_summary(pos)
 
@@ -3768,4 +4974,15 @@ class BracketExecutor:
             "p2_armed":          pos.safe_opposite_price > 0,
             "p2_breached":       pos.dipped_below_safe_price,
             "p2_resting_posted": pos.p2_resting_posted,
+            # ── Confidence and bet result ───────────────────────────────
+            "confidence_score": pos.confidence_score,
+            "original_bet_correct": (
+                (pos.momentum_side == "YES" and pos.outcome == "YES_WINS")
+                or (pos.momentum_side == "NO"  and pos.outcome == "NO_WINS")
+            ) if pos.outcome not in ("", "UNKNOWN") else None,
+            # ── Rescue timing chain ─────────────────────────────────────
+            "p1_filled_at":           pos.p1_filled_at,
+            "rescue_threshold_hit_at": pos.rescue_threshold_hit_at,
+            "rescue_triggered_at":    pos.rescue_triggered_at,
+            "rescue_filled_at":       pos.rescue_filled_at,
         }

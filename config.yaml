@@ -258,8 +258,8 @@ crypto_direction:
 
   # Bracket parameters
   target_y_price: 0.34                # legacy fallback — only used when phase2_target_profit_per_share is 0
-  phase2_target_profit_per_share: 0.05  # y2 (ideal anchor) computed from Phase 1 fill price:
-                                        # max price where bracket nets >=5c/share after fees
+  phase2_target_profit_per_share: 0.10  # ideal_y anchor: tighten Phase2 when bracket nets >=10c/share after fees
+                                        # Example: YES@0.58 → ideal_y when NO ≤ 0.31 (YES ≥ 0.70). Locks $1.00+ guaranteed.
                                         # set to 0.0 to revert to legacy target_y_price behaviour
   phase2_min_locked_profit_per_share: 0.00   # dynamic safe-y can arm above 34c as long as the bracket is still profitable after fees
   phase2_reversal_threshold: 0.01     # Opposite side must bounce >= 1c from its floor
@@ -337,35 +337,48 @@ crypto_direction:
 # ---------------------------------------------------------------------------
 crypto_direction_profiles:
   polymarket_btc_5m:
-    report_shares: 1.0              # test mode: 1 share per trade to validate behaviour safely
-    phase1_shares: 1.0              # test mode: 1 share per trade
+    execute_enabled: false          # PAPER MODE — use --observe-crypto-instance to run shadow fills
+    shadow_execute_enabled: true    # simulate fills against real live orderbook (no wallet touched)
+    report_shares: 10.0             # 10 shares — clean math, Phase 2 and hedge always clear notional
+    phase1_shares: 10.0             # 10 shares (~$5.50-6.50 per trade)
     venue: "polymarket"
     instance_name: "polymarket_btc_5m"
     btc:
       slug_prefix: "btc-updown-5m"
-      min_asset_move_pct: 0.0002
+      min_asset_move_pct: 0.0001    # Lowered from 0.0002 (0.02% → 0.01%) for more signals.
+                                    # 0.01% = ~$7 BTC move at $70k. Small but real directional signal.
+                                    # EMA filter + lag_threshold≥0 + rescue now protect quality so looser move gate is safe.
     track_btc: true
     track_eth: false
     prefer_higher_liquidity: false
     window_duration_seconds: 300
     window_settle_seconds: 15
     time_gate_minutes: 1.0
-    entry_range_low: 0.55
-    entry_range_high: 0.65              # widened: 0.62-0.65 = scalp mode (P2 disabled, shallow reversal exit)
-    entry_core_range_high: 0.61         # 0.55-0.61 = full bracket mode with P2
+    entry_range_low: 0.45               # Lowered from 0.55: allows cheap-side entries (YES@0.45 or NO@0.45)
+                                        # when market is moderately one-sided. Rescue still works:
+                                        # entry@0.45, rescue at 0.39 (6c), opposite at ~0.61 → cost=1.06, max -$0.60.
+    entry_range_high: 0.65              # Lowered from 0.80 → 0.65 to block the 0.70-0.80 entry class.
+                                        # At 0.75 entry: bracket_cost = 0.75+0.32 = 1.07 → loss $0.70 even with rescue.
+                                        # At ≤0.65 entry: rescue always buys NO while Polymarket is still lagged →
+                                        # bracket_cost ≤ 1.05 → max loss $0.50 on 10 shares.
+    entry_core_range_high: 0.65
     stretch_entry_range_high: 0.65
-    stretch_min_asset_move_pct: 0.00025
+    stretch_min_asset_move_pct: 0.00025 # RESTORED to original. Was 0.0015 (wrong — 6x too high, same root cause as core threshold)
     stretch_min_chop_score: 0.66
     stretch_min_lag_gap: 0.03
     stretch_min_consecutive_polls: 2
     core_min_consecutive_polls: 3     # require signal to hold 3 consecutive polls (~3s) before firing;
                                       # filters BTC noise spikes that reverse within 6-27s of entry
-    lag_threshold: -0.01              # was 0.015 — same bracket logic as 15m: Phase 2 handles direction
-                                      # uncertainty so pure GBM edge isn't required. 5m lag is nearly
-                                      # centered at 0 (median -0.0095), so -0.01 is conservative vs 15m's
-                                      # -0.02. Simulated impact: 37% → 52% window hit rate.
-                                      # Persistence gate (3 polls) guards against fast-reversal noise.
-    continuation_enabled: false
+    lag_threshold: -0.13              # Raised from -0.20. Blocks signals where lag_gap < -0.13 (high mean-reversion risk).
+                                      # Analysis: lag < -0.13 → immediate reversal in 2/2 cases (22:35 lag=-0.19, 23:00 lag=-0.135).
+                                      # lag=-0.124 (22:45 profitable) still ALLOWED. Saves ~$3 in losses per bad window.
+                                      # Lag model is designed for range-bound markets — in trending windows it always
+                                      # produces negative gaps (GBM says price has gone "too far") and blocks valid signals.
+                                      # EMA filter is now the primary directional gate. Rescue caps losses.
+                                      # -0.20 still blocks pathological cases (lag_gap < -0.20 = GBM 20c+ off market).
+    continuation_enabled: true            # Re-enabled: fires mid-window when trend is established.
+                                           # More directionally accurate than lag (fires AFTER move is confirmed, not on GBM prediction).
+                                           # EMA filter + rescue protect against wrong-direction continuation signals.
     continuation_min_minutes_remaining: 1.5
     continuation_min_asset_move_pct: 0.00035
     continuation_min_chop_score: 0.66
@@ -379,23 +392,134 @@ crypto_direction_profiles:
     phase1_skip_depth_precheck: true       # Fix1: skip orderbook pre-check on attempt 0; submit FOK directly to save ~100-300ms latency
     phase1_lag_retry_multiplier: 0.5       # Fix2: on retry, chase up to signal_price + lag_gap*0.5 (capped at entry_range_high)
     # Exit guardrails — aligned with 15m fixes; all three exit paths use live bid stack
-    hard_exit_min_sell_price: 0.10         # override base 0.40 — allow selling down to 10c
-    hard_exit_emergency_min_sell_price: 0.01  # was 0.40 — fix: allow full sweep to 1c floor
+    hard_exit_min_sell_price: 0.35         # FIX 2026-03-23: raised from 0.10. See profile-level comment.
+    hard_exit_emergency_min_sell_price: 0.30  # FIX 2026-03-23: raised from 0.01. Never chase below 30c.
     hard_exit_market_through_cents: 0.02   # enable mark-anchored floor for live bid sweep
     hard_exit_min_hold_seconds: 5          # short grace for 5m (no 45s delay like old 15m bug)
     hard_exit_min_hold_catastrophic_stop: 0.35
-    crossback_stop_buffer: 0.04            # 4c buffer (vs 5c on 15m) — tighter for shorter window
+    hard_exit_stop_price: 0.35             # lowered from 0.52 — 0.52 was cancelling resting P2 GTC prematurely
+                                           # (721b9ecd: NO@0.59, P2 GTC posted at 0.40, hard exit cancelled at 0.52 after 2s,
+                                           #  price then tightened to 0.32 → missed 8.4% bracket). With resting-limit mode,
+                                           #  P2 GTC is the primary protection; hard exit should be last-resort only.
+    min_bracket_shares: 1.0               # No hard 10-share requirement — accept any partial fill ≥1 share.
+                                           # If only 6 shares available at signal price, take 6. Rescue/P2 match Phase 1 fill size.
+    btc_trend_filter_enabled: true         # Block entry when 60s BTC spot trend contradicts signal direction.
+                                           # e.g., buying NO (BTC won't rise) while BTC trended UP last 60s → skip.
+                                           # NEUTRAL is always allowed. Eliminates "BTC reversal already in progress" entries.
+    btc_trend_filter_lookback_seconds: 60.0
+    phase1_shares_strong: 15.0            # 15 shares when lag_gap >= -0.05 (high-confidence entry, market well behind BTC)
+    phase1_shares_weak: 5.0               # 5 shares when lag_gap < -0.10 (borderline signal, reduced exposure)
+    phase1_size_tier_strong_lag: -0.05    # lag_gap >= -0.05 → strong tier (GBM price ~5c+ ahead of market)
+    phase1_size_tier_weak_lag: -0.10      # lag_gap <  -0.10 → weak tier  (GBM and market nearly aligned)
+    # Confidence-tiered position sizing (overrides phase1_shares based on 1–10 score)
+    confidence_shares_low: 5             # score 1-4: weak signal, 5 shares, observe behavior
+    confidence_shares_mid: 10            # score 5-7: medium signal, 10 shares (default)
+    confidence_shares_high: 15           # score 8-10: strong signal, 15 shares
+    confidence_tier_low_max: 4           # scores <= this → low tier
+    confidence_tier_high_min: 8          # scores >= this → high tier
+    # ── Overnight chop guard [C] ──────────────────────────────────────────────
+    # Data shows midnight–6am ET is where chop clusters happen:
+    # Mar 23 23:00 = -$10.49 (0W/7L), Mar 24 01:00 = -$5.47 (4W/8L) — all whipsaws.
+    # Cap to 5 shares during this window regardless of confidence score.
+    overnight_chop_guard_enabled: true
+    overnight_chop_start_hour_et: 0      # midnight ET (inclusive)
+    overnight_chop_end_hour_et: 6        # 6am ET (exclusive, i.e., resumes at 6:00am)
+    overnight_chop_max_shares: 5         # max shares during overnight window
+    chop_min_score: 0.01                  # probe mode: effectively disabled — any chop level passes
+    crossback_stop_buffer: 0.70            # SETTLEMENT HEDGE DISABLED: threshold=entry-0.70 < 0 for all entries ≤0.65 → never fires.
+                                           # 11 hedges analysed: 7 BAD (correct signals, cost $42.92) vs 4 GOOD (saved $19.65).
+                                           # Net hedge damage: -$23.27 over ~20 positions. Hedge converted +$14 PnL into -$9 PnL.
+                                           # Worst case: 1464bdba YES crashed 46c to 0.11 in 117s, bought NO@0.94 ($5.16 loss), YES won.
+                                           # Direction accuracy 69% → EV +$1.20/trade without hedge. Better to just let positions settle.
     crossback_min_hold_seconds: 1.0        # same short grace as 15m — react fast to reversals
     shallow_reversal_drop_threshold: 0.02  # same as 15m
+    reversal_exit_buffer: 0.01             # 1c below armed threshold before reversal exit fires (Layer 2)
     # Tiered P2 strategy: bracket mode for 0.55-0.61 entries, scalp mode for 0.62-0.65
-    phase2_max_entry_price: 0.62           # entries >= 0.62 skip P2 — shallow reversal exits for tiny profit
+    phase2_resting_limit_enabled: false    # Disabled in favour of peak_reversal_mode (OG design).
+                                           # Resting GTC was filling IMMEDIATELY on breach (NO already below safe_y while YES still rising)
+                                           # — locking small profits instead of letting runs go to ideal_y.
+    phase2_peak_reversal_mode: true        # OG design: arm at safe_y, tighten at ideal_y, BUY OPPOSITE only when YES reverses from peak.
+                                           # Arms when (P1+NO) ≤ 0.95. Buys when YES drops phase2_peak_reversal_cents from its peak.
+                                           # Lets winning trades run to 0.80-0.99 instead of locking at 0.63.
+    phase2_peak_reversal_cents: 0.03       # Buy NO when YES falls 3c from its peak (e.g. YES peaked at 0.72 → buy when falls to 0.69)
+                                           # Small enough to catch early reversals, large enough to ignore sub-second noise.
+    phase2_min_locked_profit_per_share: 0.01  # Fire Phase2 peak-reversal when bracket locks ≥1c/share net profit.
+                                           # Lowered from 0.05 → 0.01: the 5c gate was too tight on fast crashes —
+                                           # YES would skip through 0.630 (5c profit) to 0.550 (loss) in one tick,
+                                           # leaving rescue to buy NO at 0.480 (losing bracket) instead of Phase2
+                                           # firing at 0.370 (+3–5c profit). 1c gate lets Phase2 fire at near-breakeven
+                                           # if that's all that's available, turning a -$0.69 rescue into a +$0.10 win.
+                                           # Bracket cost must be ≤ 0.99 for Phase2 to arm (P1 + NO ≤ 0.99).
+    phase2_max_entry_price: 0.65           # lowered to match entry_range_high (0.65)
+    # ── Rescue bracket params ─────────────────────────────────────────────
+    rescue_trigger_drop_cents: 0.08       # trigger rescue when momentum side falls 8c from entry (e.g. NO 0.62 → 0.54)
+                                           # Polymarket rescue bracket = 1.01 + cents_fallen_at_execution regardless of trigger
+                                           # Lower trigger = more whipsaw rescues (60% of rescues are whipsaws at 3-6c)
+                                           # 8c filters most noise bounces; BTC early rescue handles genuine fast-moving losses
+                                           # 6c (from 7c): catches real reversals earlier without reacting to 1-5c noise
+    rescue_confirm_seconds: 1.0           # price must stay below trigger for 1s before rescue buys start
+                                           # Reduced from 3.0s: 3s confirmation let market move 8-14c further past trigger → bracket_cost 1.14-1.17.
+                                           # At instant trigger (0s), bracket_cost is always ~1.06. 1s is the noise filter (6c trigger handles spikes).
+                                           # Analysis: extra cost from 3s delay across 6 rescues = $4.70 total. 1s estimated savings ~$3-4.
+                                           # 3s filters single-tick spikes but acts fast enough to catch cheap NO prices
+    rescue_max_no_price: 0.65             # don't buy NO above 0.65 even to complete fill (bracket cost would be 1.23+ → $2.30 loss)
+                                           # 0.65 ceiling still much better than catastrophic hard exits at 0.01-0.03 fill
+    # ── BTC-lead rescue (early trigger via consecutive BTC ticks) ──────────
+    # Bypasses the Polymarket confirmation window the moment BTC shows 3 consecutive
+    # adverse ticks AND momentum_ask has already crossed the rescue threshold.
+    # BTC leads Polymarket by 0.5-2s → we buy opposite while Polymarket still
+    # shows cheap pre-reversal price.  15s min_hold prevents trigger on entry noise.
+    # Math: if NO fires at 0.450 (Polymarket lagged) vs 0.470 (after reprice):
+    #   bracket_cost = 0.580 + 0.450 = 1.030 → max loss = $0.30 on 10 shares
+    #   vs standard path: 0.580 + 0.470 = 1.050 → max loss = $0.50
+    btc_rescue_early_enabled: true
+    btc_rescue_min_hold_seconds: 5.0      # [A] 5s breathing room before BTC rescue can fire.
+                                          # Data showed 3.8s whipsaws with 1.0s gate — market hadn't established direction.
+                                          # Real crashes are still detectable at 5s; sub-5s dips are mostly noise that recovers.
+                                          # Was: 1.0s → 3.0s (too slow for flash crashes) → 1.0s (caused sub-5s whipsaws) → 5.0s
+    btc_rescue_lookback_seconds: 0.75     # tighter window: net BTC move over 0.75s (3 polls) — fires faster
+    btc_rescue_min_net_move_pct: 0.0003   # [B] 0.03% net adverse BTC move fires early rescue (~$21 at $71k in 0.75s).
+                                          # Tripled from 0.0001 (0.01%, ~$7): single tick noise was triggering false rescues.
+                                          # $21/0.75s means BTC is genuinely moving hard against the position, not twitching.
+                                          # Genuine fast crashes ($50+/0.75s) still caught well above this threshold.
+                                          # Was: 0.0008 (never fired) → 0.0002 → 0.0001 (too sensitive) → 0.0003
+    # ── BTC-lead Phase 2 reversal (fires before Polymarket reprices) ─────────
+    # When Phase 2 is armed in peak_reversal_mode, fires immediately on 3
+    # consecutive adverse BTC ticks — catches V-shape crashes where a single
+    # 200ms Polymarket poll misses the entire bounce (armed@0.310, executed@0.540).
+    # BTC consecutive ticks = 0.75s of confirmed directional movement.
+    btc_phase2_reversal_enabled: true
+    btc_phase2_consecutive_ticks: 3
+    btc_phase2_tick_min_move_pct: 0.0001  # same noise filter as rescue
+    # ── Signal-time bracket math floor ────────────────────────────────────
+    # Blocks entry when 1.0 - YES_ask*(1+fee) - NO_ask*(1+fee) < -0.03 at signal time.
+    # 11:50 PM window had net_bracket=-0.0964 (entry@0.75 + NO@0.29) — bracket was
+    # already $0.96 underwater before any fill. Gate would have blocked that signal.
+    # -0.03 means "bracket cost already exceeds 1.03 at signal prices → skip".
+    min_net_bracket_target: -0.03
     # ── Confirmation gate ─────────────────────────────────────────────────
-    # Data analysis of 27 never-armed losing positions:
-    # 10s catches 16/25 ($14.69 saved), 30s catches 23/25 ($26.61 saved).
-    # 30s blocks zero of 29 armed positions (tightest armed has 106s remaining).
-    # 45s adds only $1.09 more. 30s is the optimal breakpoint.
-    signal_confirmation_delay_seconds: 30.0
-    signal_confirmation_min_minutes_remaining: 1.0  # skip if <1 min left post-gate
+    # Gate removed — 30s delay was blocking fast-moving winning signals
+    # (e.g. 0.57→0.68, 0.56→0.72 in 30s). FOK is the natural price gate:
+    # if price moved away, the order simply doesn't fill.
+    # Persistence gate (core_min_consecutive_polls: 3) provides spike protection.
+    signal_confirmation_delay_seconds: 0
+    signal_confirmation_min_minutes_remaining: 1.0  # skip if <1 min left in window
+    # ── Entry filter (polymarket_btc_5m) ──────────────────────────────────────
+    # entry_filter_skip_lag_model MUST be here (profile root) — bracket executor
+    # uses the full CryptoDirectionConfig, not the btc: sub-config.
+    # Previous placement was in polymarket_btc_15m by mistake (wrong profile).
+    entry_filter_enabled: true
+    entry_filter_skip_lag_model: false     # Re-enabled: lag model CAN fire but must pass the gap_to_ceiling gate below.
+                                           # Blocking lag entirely killed all signals (continuation_enabled=false = no other model).
+                                           # Root issue was BAD entries (gap too large), not lag model itself.
+                                           # Data: profitable brackets had gap=0.03-0.05; losing trades had gap=0.09 (NO too far from arm).
+    entry_filter_max_gap_to_ceiling: 0.080 # Widened from 0.060: allow entries where Phase 2 needs up to 8c move to arm.
+                                           # Needed for wider entry range (0.45-0.65): cheap entries have larger gap naturally.
+                                           # Losing: YES@0.59 NO=0.47 ceiling=0.38 → gap=0.09 → BLOCKED ✓
+                                           # Profitable: YES@0.58 NO=0.44 ceiling=0.39 → gap=0.05 → ALLOWED ✓
+                                           # Profitable: YES@0.56 NO=0.44 ceiling=0.41 → gap=0.03 → ALLOWED ✓
+                                           # Ensures Phase 2 can realistically arm within the window (NO only needs ≤6c move).
+    entry_filter_min_minutes_remaining: 4.0 # must have ≥4 min remaining for Phase 2 to arm+fill
     hard_exit_dust_shares: 0.25
     immediate_band_entry_enabled: false
     poll_interval_seconds: 0.25            # match 15m polling cadence for fast exit detection
@@ -520,15 +644,20 @@ crypto_direction_profiles:
     #     data showed 2 signals with gap > 0.025 both at 0% arm rate, but next cohort
     #     at 0.025-0.030 had better arm rates; 3c gap is still a meaningful quality gate.
     entry_filter_enabled: true
-    entry_filter_skip_lag_model: false     # was true — re-enable lag signals; chop+gap gates maintain quality
+    entry_filter_skip_lag_model: true      # FIX 2026-03-23: reverted to true. Lag model caused YES@0.65 entry with BTC falling → -$4.06.
+                                           # Lag fires when GBM-implied > actual price, but in strong trends the gap WIDENS before closing.
+                                           # Default was true for exactly this reason (lag arms 17% vs continuation 45%).
     entry_filter_max_gap_to_ceiling: 0.030 # was 0.025 — slight loosening based on cohort data
     entry_filter_min_minutes_remaining: 5.0 # was 7.0 — resting GTC needs ~3-4min; 5min is conservative
     shallow_reversal_drop_threshold: 0.02
+    reversal_exit_buffer: 0.01             # 1c below armed threshold before reversal exit fires (Layer 2)
     crossback_stop_buffer: 0.05
     use_websocket_feed: true
-    hard_exit_min_sell_price: 0.10             # override base 0.40 — ladder goes down to 10c normally
-    hard_exit_emergency_min_sell_price: 0.01   # was 0.15; code NOW reads this on retries (include_emergency=True)
-                                               # 0.40 floor was blocking ALL sells when bid crashed to 0.24
+    hard_exit_min_sell_price: 0.35             # FIX 2026-03-23: raised from 0.10. Floor at 35c = if book is gone below 35c,
+                                               # don't chase — let position settle. P2 bracket makes settlement safe anyway.
+                                               # 0.10 floor caused fill at 0.25 (YES@0.65 entry = -$4.06 loss).
+    hard_exit_emergency_min_sell_price: 0.30   # FIX 2026-03-23: raised from 0.01. Never sell below 30c on emergency retry.
+                                               # With P2 bracket, settling a losing P1 is better than panic-selling at 0.01.
     hard_exit_market_through_cents: 0.02       # enable mark-anchored floor extension (required for has_fallback_ladder gate)
     hard_exit_dust_shares: 0.25
     hard_exit_high_entry_price: 0.64      # explicit override: entries ≥64c use tighter stop

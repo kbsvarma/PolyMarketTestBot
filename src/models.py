@@ -561,6 +561,13 @@ class BracketSignalEvent(BaseModel):
     lag_gap: float          # implied_momentum_price - momentum_price (larger = better entry)
     chop_score: float       # 0.0 (choppy) to 1.0 (perfectly clean directional move)
 
+    # --- Short-term BTC trend at signal time (EMA-based, ~30s lookback) ---
+    # "UP": BTC rising in last 30s → confirms YES signal, contradicts NO signal
+    # "DOWN": BTC falling in last 30s → confirms NO signal, contradicts YES signal
+    # "NEUTRAL": insufficient data or move < 0.01%
+    btc_ema_trend: str = "NEUTRAL"
+    btc_ema_trend_pct: float = 0.0   # (current - 30s_ago) / 30s_ago as % — magnitude of 30s move
+
     # --- :00-second BTC/ETH price history this window ---
     checkpoints: list[WindowCheckpoint] = Field(default_factory=list)
 
@@ -577,6 +584,12 @@ class BracketSignalEvent(BaseModel):
     no_token_id: str
     market_liquidity: float = 0.0   # From Polymarket market metadata
     market_volume: float = 0.0      # 24h volume if available
+
+    # --- Confidence score (1–10) computed at signal time ---
+    # Weighted composite of signal quality metrics:
+    #   BTC move (40%), chop score (25%), lag gap (20%),
+    #   time remaining (10%), liquidity (5%)
+    confidence_score: int = 5
 
     # --- Post-signal outcome (populated after window closes) ---
     observation: PostSignalObservation | None = None
