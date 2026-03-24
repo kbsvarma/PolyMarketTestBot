@@ -425,6 +425,14 @@ crypto_direction_profiles:
     overnight_chop_start_hour_et: 0      # midnight ET (inclusive)
     overnight_chop_end_hour_et: 6        # 6am ET (exclusive, i.e., resumes at 6:00am)
     overnight_chop_max_shares: 5         # max shares during overnight window
+    # ── Live go-live safety cap ───────────────────────────────────────────────
+    # Hard ceiling on shares regardless of confidence tier.
+    # conf=8-10 (15-share tier) has NEVER fired in shadow — too risky for live.
+    # Raise to 0 (disabled) only after validating conf=8-10 signals in live trading.
+    live_max_shares_cap: 10              # max 10 shares per bracket at go-live
+    btc_rescue_fill_slippage_cents: 0.03 # BTC rescue first-attempt ceiling = snapshot + 3c
+                                          # If market has moved >3c past snapshot, first attempt
+                                          # fails and retry uses rescue_max_no_price normally.
     chop_min_score: 0.01                  # probe mode: effectively disabled — any chop level passes
     crossback_stop_buffer: 0.70            # SETTLEMENT HEDGE DISABLED: threshold=entry-0.70 < 0 for all entries ≤0.65 → never fires.
                                            # 11 hedges analysed: 7 BAD (correct signals, cost $42.92) vs 4 GOOD (saved $19.65).

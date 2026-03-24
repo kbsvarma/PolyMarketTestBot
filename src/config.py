@@ -632,6 +632,14 @@ class CryptoDirectionConfig(BaseModel):
     overnight_chop_start_hour_et: int = 0    # midnight ET
     overnight_chop_end_hour_et: int = 6      # 6am ET (exclusive)
     overnight_chop_max_shares: float = 5.0   # share cap during overnight window
+    # Hard live share cap — safety ceiling applied AFTER all other sizing logic.
+    # Set this to 10 for initial live deployment until conf=8-10 signals are
+    # validated in live trading. 0 = no cap (use full confidence-tier sizing).
+    live_max_shares_cap: float = 0.0
+    # BTC rescue first-attempt fill ceiling = snapshot_price + this buffer.
+    # 3c allows for normal market microstructure movement between detection
+    # and exchange acknowledgement. Retries use rescue_max_no_price normally.
+    btc_rescue_fill_slippage_cents: float = 0.03
 
 
 

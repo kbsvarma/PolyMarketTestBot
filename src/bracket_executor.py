@@ -201,6 +201,12 @@ class BracketPosition:
     # Tracks whether the BTC-based early rescue has already been triggered so
     # the Polymarket confirmation block is bypassed exactly once.
     btc_rescue_early_fired:  bool = False
+    # Snapshot of opposite_ask at the moment BTC early rescue was detected.
+    # Used as the fill-price ceiling on the FIRST rescue attempt so we capture
+    # the BTC-leads-Polymarket timing advantage instead of filling at whatever
+    # the book shows 0.5s later on the next poll.
+    # Falls back to rescue_max_no_price on subsequent attempts if first fails.
+    btc_rescue_opp_ask_snapshot: float = 0.0
     # Tracks whether the BTC-based Phase 2 reversal has already been fired.
     btc_phase2_reversal_fired: bool = False
 
@@ -1319,6 +1325,19 @@ class BracketExecutor:
                     _now_et_hour, _base_shares, _night_cap,
                 )
                 _base_shares = _night_cap
+        # ── Hard live share cap (go-live safety ceiling) ────────────────────
+        # Applied last, after confidence tier and overnight guard.
+        # Prevents the untested conf=8-10 (15-share) tier from firing in live
+        # trading before it has been validated. Set live_max_shares_cap: 0 to
+        # remove the cap once conf=8-10 signals have been observed in live mode.
+        _live_cap = float(getattr(self._cfg, "live_max_shares_cap", 0.0))
+        if _live_cap > 0 and _base_shares > _live_cap:
+            logger.info(
+                "BracketExecutor: 🔒 Live share cap active — capping shares "
+                "{:.0f} → {:.0f}  position_id will be assigned",
+                _base_shares, _live_cap,
+            )
+            _base_shares = _live_cap
         # ────────────────────────────────────────────────────────────────────
         target_shares = max(
             round(_base_shares, 3),
@@ -2439,10 +2458,11 @@ class BracketExecutor:
                 # BTC leads Polymarket by 0.5-2s so opposite_ask is still at the
                 # cheap pre-reprice price.  Net-move check is robust to choppy ticks
                 # (unlike consecutive-tick check which breaks on any neutral tick).
-                pos.rescue_triggered       = True
-                pos.btc_rescue_early_fired = True
+                pos.rescue_triggered             = True
+                pos.btc_rescue_early_fired       = True
+                pos.btc_rescue_opp_ask_snapshot  = opposite_ask  # lock in pre-reprice price
                 now_ts = time.time()
-                pos.rescue_triggered_at    = now_ts
+                pos.rescue_triggered_at          = now_ts
                 logger.info(
                     "BracketExecutor: ⚡ BTC EARLY RESCUE — net BTC adverse move {:.4%}  "
                     "asset={}  entry={:.4f}  momentum_now={:.4f}  "
@@ -2565,13 +2585,39 @@ class BracketExecutor:
 
         pos.rescue_last_attempt_ts = now_ts
 
-        # FAK sweep: submit limit at the rescue ceiling (rescue_max_no_price).
-        # FOLLOW_TAKER fills at the actual best ask (not the ceiling price) — so
-        # we pay the real market price, not 0.65. Submitting at the ceiling means
-        # the order never fails due to price mismatch: one shot, fills immediately
-        # at whatever the book offers up to the ceiling. Eliminates the 2-second
-        # FOK retry gap that was adding 3-8c extra cost per rescue.
-        target_price = min(round(max_opp_price, 2), 0.99)
+        # FAK sweep: determine the fill-price ceiling for this rescue attempt.
+        #
+        # BTC early rescue path (first attempt only):
+        #   Use the snapshot price captured at detection time + a small slippage
+        #   buffer.  This preserves the BTC-leads-Polymarket timing advantage —
+        #   we detected opposite_ask=0.36 BEFORE Polymarket repriced, so we
+        #   should fill near 0.36, not at whatever the book shows 0.5s later.
+        #   If the first attempt fails (market moved past snapshot+buffer before
+        #   the order reached the exchange), fall back to max_opp_price on retry
+        #   so rescue isn't permanently blocked on a stale ceiling.
+        #
+        # All other paths (Polymarket trigger, retry):
+        #   Submit at max_opp_price (rescue_max_no_price = 0.65).
+        #   FOLLOW_TAKER fills at the actual best ask, not the ceiling — so we
+        #   pay the real market price, not 0.65.  One shot, fills immediately.
+        _btc_fill_slippage = float(getattr(self._cfg, "btc_rescue_fill_slippage_cents", 0.03))
+        _is_first_btc_attempt = (
+            pos.btc_rescue_early_fired
+            and pos.btc_rescue_opp_ask_snapshot > 0
+            and pos.rescue_filled_shares == 0       # no shares filled yet = first attempt
+            and pos.rescue_last_attempt_ts == 0     # rescue_last_attempt_ts set AFTER this block
+        )
+        if _is_first_btc_attempt:
+            _snap_ceiling = round(pos.btc_rescue_opp_ask_snapshot + _btc_fill_slippage, 2)
+            target_price = min(_snap_ceiling, max_opp_price, 0.99)
+            logger.info(
+                "BracketExecutor: 🎯 BTC rescue first attempt — using snapshot ceiling "
+                "{:.3f} + {:.0f}c buffer = {:.3f}  (max_opp={:.3f})  position_id={}",
+                pos.btc_rescue_opp_ask_snapshot, _btc_fill_slippage * 100,
+                target_price, max_opp_price, pos.position_id,
+            )
+        else:
+            target_price = min(round(max_opp_price, 2), 0.99)
 
         logger.info(
             "BracketExecutor: 🛡 Rescue buying opposite  asset={}  "
