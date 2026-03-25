@@ -1691,6 +1691,30 @@ async def run_bracket_signal_observer(
                         if w and ev._state and ev._state.window_open_ts != new_ts:
                             ev.on_window_open(new_ts, w.asset_price(), mid_window=False)
 
+            # ── Stale-window guard ───────────────────────────────────────────
+            # Root cause of the "TIME_GATE_FAIL forever" stuck-window bug:
+            # check_window_transition() sets _last_window_ts = new_ts BEFORE
+            # the loop that calls ev.on_window_open(new_ts). If any exception
+            # fires in between (API call, resolution error, etc.), _last_window_ts
+            # is already updated so future calls return [] — the evaluator stays
+            # permanently on the old window and every eval returns TIME_GATE_FAIL.
+            # This guard detects the condition on every tick and force-opens the
+            # evaluator to the current real-time window.
+            _realtime_window_ts = current_window_ts(cfg.window_duration_seconds)
+            for _stale_asset, _stale_ev in evaluators.items():
+                if (
+                    _stale_ev._state
+                    and _stale_ev._state.window_open_ts < _realtime_window_ts
+                ):
+                    _stale_w = watcher.get_watcher(_stale_asset)
+                    _stale_price = _stale_w.asset_price() if _stale_w else 0.0
+                    logger.warning(
+                        "⚠️  Stale window guard — forcing on_window_open  "
+                        "asset={}  stale_ts={}  realtime_ts={}",
+                        _stale_asset, _stale_ev._state.window_open_ts, _realtime_window_ts,
+                    )
+                    _stale_ev.on_window_open(_realtime_window_ts, _stale_price, mid_window=True)
+
             # 2. Refresh YES/NO prices (throttled internally)
             await watcher.refresh_all_prices()
 

@@ -128,12 +128,12 @@ strategies:
   official_signal_min_edge_pct: 0.08
   official_signal_min_source_reliability: 0.70
   official_signal_min_confidence: 0.68
-  official_signal_live_enabled: true         # was false - enabling for momentum signal generator
+  official_signal_live_enabled: false        # disabled — only BTC 5m bracket running
   correlation_min_gap_pct: 0.012             # was 0.02 - captures 12 near-miss groups at 1.6-1.99%
   correlation_min_group_size: 2
   correlation_max_groups: 16
   correlation_near_miss_gap_ratio: 0.60      # was 0.80 - wider near-miss detection
-  correlation_live_enabled: true
+  correlation_live_enabled: false            # disabled — only BTC 5m bracket running
   supplemental_paper_relaxed_enabled: true
   supplemental_paper_relaxed_min_confidence: 0.72
   paired_binary_min_edge_pct: 0.018          # was 0.035 - YES+NO sums clustering at 0.982-0.994
@@ -143,7 +143,7 @@ strategies:
   paired_binary_slippage_buffer_pct: 0.003
   paired_binary_max_candidates_per_cycle: 2
   paired_binary_max_best_level_fraction: 0.15
-  paired_binary_live_enabled: true
+  paired_binary_live_enabled: false          # disabled — only BTC 5m bracket running
   resolution_window_max_hours: 720           # was 72 - diagnostic shows nearest market is 215h out (March 26)
   resolution_window_min_price: 0.35          # was 0.62 - find underpriced markets at 0.35-0.65
   resolution_window_min_edge_pct: 0.02       # was 0.04 - even 2% edge is profitable
@@ -151,15 +151,15 @@ strategies:
   resolution_window_near_miss_price_buffer: 0.08  # was 0.05 - wider near-miss band
   resolution_window_target_fair_price: 0.93  # was 0.96 - conservative fair-value anchor
   resolution_window_min_liquidity: 50.0      # was 100.0 - more candidates
-  resolution_window_live_enabled: true
+  resolution_window_live_enabled: false      # disabled — only BTC 5m bracket running
 endpoints:
   gamma_base_url: https://gamma-api.polymarket.com
   clob_base_url: https://clob.polymarket.com
   data_base_url: https://data-api.polymarket.com
   user_agent: polymarket-wallet-follow-bot/0.2
 rtds:
-  enabled: false
-  url: wss://ws-subscriptions-clob.polymarket.com/ws/price
+  enabled: true
+  url: wss://stream.binance.com/ws/btcusdt@aggTrade  # Polymarket /ws/price is dead (404); point to Binance directly
   ping_interval_seconds: 5.0
   staleness_max_seconds: 1.5
   clob_staleness_max_seconds: 0.8
@@ -302,6 +302,7 @@ crypto_direction:
   # ---------------------------------------------------------------------------
   execute_enabled: true               # conservative live reset
   phase2_enabled: true                # both phases active — set false to test P1 only
+  phase2_ask_gate_enabled: true       # only attempt Phase 2 FOK when ask is within 2¢ of target; set false to revert
   max_concurrent_brackets: 1         # max open bracket positions across all assets
   phase1_shares: 5.0                 # target Phase 1 size on liquid windows
   min_bracket_shares: 5.0            # minimum executable Phase 1 size; if visible depth is below this, skip
@@ -337,10 +338,10 @@ crypto_direction:
 # ---------------------------------------------------------------------------
 crypto_direction_profiles:
   polymarket_btc_5m:
-    execute_enabled: false          # PAPER MODE — use --observe-crypto-instance to run shadow fills
+    execute_enabled: true           # LIVE MODE
     shadow_execute_enabled: true    # simulate fills against real live orderbook (no wallet touched)
     report_shares: 10.0             # 10 shares — clean math, Phase 2 and hedge always clear notional
-    phase1_shares: 10.0             # 10 shares (~$5.50-6.50 per trade)
+    phase1_shares: 5.0              # LIVE TEST — 5 shares
     venue: "polymarket"
     instance_name: "polymarket_btc_5m"
     btc:
@@ -357,12 +358,13 @@ crypto_direction_profiles:
     entry_range_low: 0.45               # Lowered from 0.55: allows cheap-side entries (YES@0.45 or NO@0.45)
                                         # when market is moderately one-sided. Rescue still works:
                                         # entry@0.45, rescue at 0.39 (6c), opposite at ~0.61 → cost=1.06, max -$0.60.
-    entry_range_high: 0.65              # Lowered from 0.80 → 0.65 to block the 0.70-0.80 entry class.
-                                        # At 0.75 entry: bracket_cost = 0.75+0.32 = 1.07 → loss $0.70 even with rescue.
-                                        # At ≤0.65 entry: rescue always buys NO while Polymarket is still lagged →
-                                        # bracket_cost ≤ 1.05 → max loss $0.50 on 10 shares.
-    entry_core_range_high: 0.65
-    stretch_entry_range_high: 0.65
+    entry_range_high: 0.58              # Lowered 0.65 → 0.58. Data (last 50 trades):
+                                        # 0.60-0.65 entries: 29% win rate, avg -$0.24 — bleeding money.
+                                        # 0.45-0.53 entries: 67% win rate, avg +$0.36 — OG design working.
+                                        # Higher entries leave no room for ideal_y and produce expensive rescues
+                                        # (bc=1.09-1.15) when momentum fails. Lower entries keep rescue affordable.
+    entry_core_range_high: 0.58
+    stretch_entry_range_high: 0.58
     stretch_min_asset_move_pct: 0.00025 # RESTORED to original. Was 0.0015 (wrong — 6x too high, same root cause as core threshold)
     stretch_min_chop_score: 0.66
     stretch_min_lag_gap: 0.03
@@ -413,8 +415,8 @@ crypto_direction_profiles:
     phase1_size_tier_weak_lag: -0.10      # lag_gap <  -0.10 → weak tier  (GBM and market nearly aligned)
     # Confidence-tiered position sizing (overrides phase1_shares based on 1–10 score)
     confidence_shares_low: 5             # score 1-4: weak signal, 5 shares, observe behavior
-    confidence_shares_mid: 10            # score 5-7: medium signal, 10 shares (default)
-    confidence_shares_high: 15           # score 8-10: strong signal, 15 shares
+    confidence_shares_mid: 5             # LIVE TEST: capped at 5 (was 10)
+    confidence_shares_high: 5            # LIVE TEST: capped at 5 (was 15)
     confidence_tier_low_max: 4           # scores <= this → low tier
     confidence_tier_high_min: 8          # scores >= this → high tier
     # ── Overnight chop guard [C] ──────────────────────────────────────────────
@@ -429,10 +431,12 @@ crypto_direction_profiles:
     # Hard ceiling on shares regardless of confidence tier.
     # conf=8-10 (15-share tier) has NEVER fired in shadow — too risky for live.
     # Raise to 0 (disabled) only after validating conf=8-10 signals in live trading.
-    live_max_shares_cap: 10              # max 10 shares per bracket at go-live
-    btc_rescue_fill_slippage_cents: 0.03 # BTC rescue first-attempt ceiling = snapshot + 3c
-                                          # If market has moved >3c past snapshot, first attempt
-                                          # fails and retry uses rescue_max_no_price normally.
+    live_max_shares_cap: 5               # hard cap 5 shares — live test
+    btc_rescue_fill_slippage_cents: 0.01 # BTC rescue first-attempt ceiling = snapshot + 1c
+                                          # Reduced from 3c: +3c was adding $0.30 extra loss on 10 shares.
+                                          # Root cause of $1.19 loss: snapshot=0.50 + 3c = 0.53 → bracket 1.11.
+                                          # With 1c: snapshot≈0.47 (4c trigger) + 1c = 0.48 → bracket 1.06 → ~$0.59 with fees.
+                                          # If market moved >1c past snapshot, first attempt fails → retry at rescue_max_no_price (0.52).
     chop_min_score: 0.01                  # probe mode: effectively disabled — any chop level passes
     crossback_stop_buffer: 0.70            # SETTLEMENT HEDGE DISABLED: threshold=entry-0.70 < 0 for all entries ≤0.65 → never fires.
                                            # 11 hedges analysed: 7 BAD (correct signals, cost $42.92) vs 4 GOOD (saved $19.65).
@@ -458,20 +462,29 @@ crypto_direction_profiles:
                                            # firing at 0.370 (+3–5c profit). 1c gate lets Phase2 fire at near-breakeven
                                            # if that's all that's available, turning a -$0.69 rescue into a +$0.10 win.
                                            # Bracket cost must be ≤ 0.99 for Phase2 to arm (P1 + NO ≤ 0.99).
-    phase2_max_entry_price: 0.65           # lowered to match entry_range_high (0.65)
+    phase2_max_entry_price: 0.58           # matches entry_range_high (0.58)
     # ── Rescue bracket params ─────────────────────────────────────────────
-    rescue_trigger_drop_cents: 0.08       # trigger rescue when momentum side falls 8c from entry (e.g. NO 0.62 → 0.54)
-                                           # Polymarket rescue bracket = 1.01 + cents_fallen_at_execution regardless of trigger
-                                           # Lower trigger = more whipsaw rescues (60% of rescues are whipsaws at 3-6c)
-                                           # 8c filters most noise bounces; BTC early rescue handles genuine fast-moving losses
-                                           # 6c (from 7c): catches real reversals earlier without reacting to 1-5c noise
+    rescue_trigger_drop_cents: 0.04       # Hard stop: fires at entry - 4c (e.g. YES@0.58 → trigger at 0.54).
+                                           # At YES=0.54, NO_ask≈0.46-0.47 (spread-adjusted; 0.48 is NO_bid, not ask).
+                                           # LESSON: previous 6c trigger meant YES=0.52 → NO_ask=0.50 → +3c slippage=0.53 → bracket 1.11 → $1.19 loss.
+                                           # 4c trigger fires when NO is still cheap (0.46-0.47), before spread widens further.
+                                           # Typical bracket at trigger: 0.58+0.47=1.05 → max loss $0.50 pre-fee → ~$0.59 with fees.
     rescue_confirm_seconds: 1.0           # price must stay below trigger for 1s before rescue buys start
                                            # Reduced from 3.0s: 3s confirmation let market move 8-14c further past trigger → bracket_cost 1.14-1.17.
-                                           # At instant trigger (0s), bracket_cost is always ~1.06. 1s is the noise filter (6c trigger handles spikes).
+                                           # At instant trigger (0s), bracket_cost is always ~1.05. 1s is the noise filter (4c trigger handles spikes).
                                            # Analysis: extra cost from 3s delay across 6 rescues = $4.70 total. 1s estimated savings ~$3-4.
                                            # 3s filters single-tick spikes but acts fast enough to catch cheap NO prices
-    rescue_max_no_price: 0.65             # don't buy NO above 0.65 even to complete fill (bracket cost would be 1.23+ → $2.30 loss)
-                                           # 0.65 ceiling still much better than catastrophic hard exits at 0.01-0.03 fill
+    rescue_deep_cross_ceiling_bypass_cents: 0.06   # When initial gap >= 6c at rescue detection, bypass ceiling entirely.
+                                           # Prevents being stuck unhedged while market spikes (e.g. gap=9c → YES runs 58→87c).
+                                           # Small extra cost (e.g. 56c vs 52c = 4c × 5 shares = $0.20) is far cheaper than
+                                           # 100s unhedged exposure. Set to 0 to disable (always respect ceiling).
+    rescue_max_no_price: 0.52             # Hard ceiling on NO fill price. At entry≤0.58: bracket≤1.10 → max pre-fee loss $1.00.
+                                           # Lowered from 0.65 (was $2.30 worst case) → now $1.09 worst case (pre-fee+fees).
+                                           # Primary protection: trigger at 4c drop means NO is already ~0.47 at fire time.
+                                           # 0.52 backstop only used if first attempt fails and market moved hard against us.
+    rescue_max_bracket_cost: 0.0          # DISABLED. Do not block rescue on bracket cost.
+                                           # Protection is entry range (≤0.58) + trigger (4c) + rescue_max_no_price (0.52).
+                                           # Cost cap caused 148s execution blocks — fills at worse price than immediate FAK.
     # ── BTC-lead rescue (early trigger via consecutive BTC ticks) ──────────
     # Bypasses the Polymarket confirmation window the moment BTC shows 3 consecutive
     # adverse ticks AND momentum_ask has already crossed the rescue threshold.
@@ -527,7 +540,9 @@ crypto_direction_profiles:
                                            # Profitable: YES@0.58 NO=0.44 ceiling=0.39 → gap=0.05 → ALLOWED ✓
                                            # Profitable: YES@0.56 NO=0.44 ceiling=0.41 → gap=0.03 → ALLOWED ✓
                                            # Ensures Phase 2 can realistically arm within the window (NO only needs ≤6c move).
-    entry_filter_min_minutes_remaining: 4.0 # must have ≥4 min remaining for Phase 2 to arm+fill
+    entry_filter_min_minutes_remaining: 3.0 # lowered from 4.0 — data shows Phase 2 completes with 1:42 left when signal fires at 3:37 remaining
+    entry_filter_min_confidence_score: 6   # skip conf=5 signals — full day data: conf=5 → -$3.15, conf≥6 → +$6.40
+                                           # set to 0 or remove to revert to no confidence gate
     hard_exit_dust_shares: 0.25
     immediate_band_entry_enabled: false
     poll_interval_seconds: 0.25            # match 15m polling cadence for fast exit detection

@@ -530,6 +530,7 @@ class CryptoDirectionConfig(BaseModel):
     entry_filter_max_gap_to_ceiling: float = 0.025  # skip if opposite_price - profitable_ceiling > N
     entry_filter_min_minutes_remaining: float = 7.0 # skip if < N minutes left in the window
     entry_filter_check_ema_trend: bool = True       # block entries where 30s BTC trend contradicts signal direction
+    entry_filter_min_confidence_score: int = 0      # skip signals below this confidence (0 = disabled; set 6 to block conf≤5)
     # WebSocket price feed toggle — set true to stream YES/NO ask prices
     # via wss://ws-subscriptions-clob.polymarket.com instead of REST polling.
     # Default false = existing REST path unchanged.
@@ -561,6 +562,11 @@ class CryptoDirectionConfig(BaseModel):
     rescue_trigger_drop_cents: float = 0.06   # e.g. YES@0.58 → rescue triggers at 0.52
     rescue_confirm_seconds: float = 3.0       # price must stay below trigger for N seconds before buying
     rescue_max_no_price: float = 0.65         # don't buy NO above 0.65 (P1+rescue > 1.23)
+    # If entry + opposite_ask > this value when rescue would execute, skip the fill
+    # and let the position settle naturally.  0.0 = disabled.
+    # At 1.03: a 0.58 entry only rescues when NO <= 0.45 (bracket ≤ 1.03).
+    # Prevents locking in guaranteed -$1.00+ losses from expensive rescues.
+    rescue_max_bracket_cost: float = 0.0
 
     # ── BTC-lead rescue (early trigger via BTC consecutive ticks) ─────────────
     # When btc_rescue_early_enabled=true, the Polymarket confirmation window is

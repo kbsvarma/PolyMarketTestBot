@@ -6,7 +6,7 @@ RTDS streams millisecond-stamped crypto price data from two sources:
   - Chainlink (the oracle that actually settles 5-min Up/Down contracts)
 
 Connection:
-  wss://ws-subscriptions-clob.polymarket.com/ws/price   (RTDS endpoint)
+  wss://stream.binance.com/ws/btcusdt@aggTrade   (Polymarket /ws/price retired 2026-03; using Binance directly)
 
 Protocol:
   1. Connect
@@ -43,19 +43,27 @@ except ImportError:
     logger = logging.getLogger(__name__)  # type: ignore[assignment]
 
 # The RTDS WebSocket endpoint (Polymarket docs)
-RTDS_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/price"
+RTDS_WS_URL = "wss://stream.binance.com/ws/btcusdt@aggTrade"  # Polymarket /ws/price endpoint retired (HTTP 404)
 
 # How often to send PING to keep connection alive (seconds)
 PING_INTERVAL_SECONDS = 5
 
-# Seconds after which we treat the feed as stale
-RTDS_STALENESS_THRESHOLD_SECONDS = 3.0
+# Seconds after which we treat the feed as stale.
+# Set to 6s (was 3s) to tolerate natural quiet periods in the Binance aggTrade
+# stream during low-volume hours (e.g. 11 PM – 2 AM ET) where 3-5s gaps
+# between trades are normal and should NOT trigger REST fallback.
+# BTC genuinely disconnected vs brief quiet: reconnect events log at INFO, so
+# a persistent REST fallback cascade is still detectable in logs.
+RTDS_STALENESS_THRESHOLD_SECONDS = 6.0
 
-# How long to wait for a message before timing out a receive attempt
-RECV_TIMEOUT_SECONDS = 6.0
+# How long to wait for a message before timing out a receive attempt.
+# Slightly above the staleness threshold so a single timeout fires exactly
+# when the staleness check would also flag the feed as stale.
+RECV_TIMEOUT_SECONDS = 8.0
 
 # Back-off cap between reconnect attempts (seconds)
-MAX_RECONNECT_BACKOFF_SECONDS = 90.0
+# Kept low so PRICES_STALE windows stay short when Binance WS is flaky
+MAX_RECONNECT_BACKOFF_SECONDS = 10.0
 
 
 @dataclass
@@ -63,11 +71,21 @@ class RTDSSnapshot:
     """Point-in-time copy of RTDS state, safe to pass around."""
     binance_price: float = 0.0
     chainlink_price: float = 0.0
-    binance_ts_ms: float = 0.0        # epoch milliseconds
+    binance_ts_ms: float = 0.0        # epoch milliseconds (Binance server clock)
     chainlink_ts_ms: float = 0.0      # epoch milliseconds
     snapshot_at: float = field(default_factory=time.time)  # epoch seconds
+    # Local-clock time of last successfully parsed message.
+    # Primary freshness signal — immune to Binance server clock skew and
+    # frozen timestamps left over from a previous connection session.
+    last_received_at: float = 0.0     # epoch seconds (local clock)
 
     # ------------------------------------------------------------------ #
+
+    def received_age_seconds(self) -> float:
+        """Seconds since the last message was received and parsed (local clock)."""
+        if self.last_received_at <= 0:
+            return 9999.0
+        return time.time() - self.last_received_at
 
     def binance_age_seconds(self) -> float:
         if self.binance_ts_ms <= 0:
@@ -80,14 +98,20 @@ class RTDSSnapshot:
         return (time.time() * 1000 - self.chainlink_ts_ms) / 1000.0
 
     def staleness_seconds(self) -> float:
-        """Seconds since the most recent update from *either* source."""
+        """Seconds since last update — uses local receive clock (primary) with
+        Binance server timestamp as a fallback for snapshots taken before the
+        local-clock field was added."""
+        if self.last_received_at > 0:
+            return self.received_age_seconds()
+        # Legacy fallback: use Binance server timestamp
         most_recent_ts_ms = max(self.binance_ts_ms, self.chainlink_ts_ms)
         if most_recent_ts_ms <= 0:
             return 9999.0
         return (time.time() * 1000 - most_recent_ts_ms) / 1000.0
 
     def is_fresh(self, threshold_seconds: float = RTDS_STALENESS_THRESHOLD_SECONDS) -> bool:
-        return self.staleness_seconds() <= threshold_seconds
+        """True if a message was received within threshold_seconds (local clock)."""
+        return self.received_age_seconds() <= threshold_seconds
 
     def binance_fresh(self, threshold_seconds: float = RTDS_STALENESS_THRESHOLD_SECONDS) -> bool:
         return self.binance_age_seconds() <= threshold_seconds
@@ -126,6 +150,8 @@ class RTDSSnapshot:
             "chainlink_price": self.chainlink_price,
             "binance_ts_ms": self.binance_ts_ms,
             "chainlink_ts_ms": self.chainlink_ts_ms,
+            "last_received_at": round(self.last_received_at, 3),
+            "received_age_seconds": round(self.received_age_seconds(), 3),
             "binance_age_seconds": round(self.binance_age_seconds(), 3),
             "chainlink_age_seconds": round(self.chainlink_age_seconds(), 3),
             "staleness_seconds": round(self.staleness_seconds(), 3),
@@ -163,6 +189,18 @@ class RTDSClient:
         self._binance_ts_ms: float = 0.0
         self._chainlink_ts_ms: float = 0.0
 
+        # Local-clock timestamp of the last successfully parsed message.
+        # Used by is_fresh() instead of Binance server timestamps — decouples
+        # freshness from clock skew and ensures the staleness counter resets
+        # to 0 the instant a new message arrives after a reconnect.
+        # Cleared to 0.0 on disconnect so the feed immediately looks stale.
+        self._last_received_at: float = 0.0
+
+        # Pending application-level pong reply to Binance heartbeat.
+        # Set by _parse_message when a {"ping": ts} is received; the recv loop
+        # sends {"pong": ts} back before processing the next message.
+        self._pending_pong: int | None = None
+
         # Diagnostics
         self._connected: bool = False
         self._reconnect_count: int = 0
@@ -180,6 +218,7 @@ class RTDSClient:
             chainlink_price=self._chainlink_price,
             binance_ts_ms=self._binance_ts_ms,
             chainlink_ts_ms=self._chainlink_ts_ms,
+            last_received_at=self._last_received_at,
         )
 
     @property
@@ -211,12 +250,32 @@ class RTDSClient:
                {"e":"aggTrade","p":"73718.01","T":1773644370974, ...}
           2. Legacy Polymarket RTDS format:
                {"source":"Binance","price":"73718.01","timestamp":1773644370974}
+
+        Note on freshness: _last_received_at is set for ANY non-empty message,
+        not just aggTrade events. Binance periodically sends application-level
+        heartbeat messages (e.g. {"ping": <timestamp>}) which have no price data
+        but still prove the connection is alive.  Setting _last_received_at here
+        prevents the feed from appearing stale during quiet periods where only
+        heartbeats (not trades) arrive.
         """
         try:
             if not raw or raw.strip() == "PONG":
                 return
+            # Any non-empty, non-PONG message proves the WebSocket is alive.
+            # Update _last_received_at regardless of whether we can parse
+            # a price from it — heartbeats, ping responses, and any other
+            # control messages all keep the connection fresh.
+            self._last_received_at = time.time()
             payload = json.loads(raw)
         except (json.JSONDecodeError, ValueError):
+            return
+
+        # Handle Binance application-level ping heartbeat.
+        # Binance sends {"ping": <timestamp_ms>} periodically; we must reply
+        # with {"pong": <same_timestamp>} or the server will close the connection
+        # after ~10 minutes of unanswered pings.
+        if isinstance(payload, dict) and "ping" in payload:
+            self._pending_pong = payload["ping"]
             return
 
         # Handle list of updates
@@ -243,6 +302,10 @@ class RTDSClient:
                 # (no real Chainlink feed; lag_signal will use price_divergence=0)
                 self._chainlink_price = price
                 self._chainlink_ts_ms = ts_ms
+                # Record local receive time — used by is_fresh() so freshness
+                # is based on "when did we last hear anything" rather than
+                # Binance server clock (decouples from clock skew and reconnects)
+                self._last_received_at = time.time()
             return
 
         # --- Legacy Polymarket RTDS format ---
@@ -261,6 +324,7 @@ class RTDSClient:
             return
 
         self._message_count += 1
+        self._last_received_at = time.time()
         if "binance" in source or not source:
             self._binance_price = price
             self._binance_ts_ms = ts_ms
@@ -308,15 +372,25 @@ class RTDSClient:
 
         logger.info("RTDS connecting url={}", self.url)
         # For Binance streams, use built-in websockets ping (protocol-level).
+        # ping_timeout=None: Binance acts as the ping sender (not the receiver),
+        # so our client-initiated pings may go unanswered — setting a timeout
+        # would cause the library to close valid connections that aren't delivering
+        # pongs.  Dead connections are instead detected via _last_received_at:
+        # if no message arrives for RECV_TIMEOUT_SECONDS the loop logs a WARNING,
+        # and on disconnect _last_received_at resets to 0 so the feed is
+        # immediately stale.
         # For legacy Polymarket RTDS, we send text "PING" manually (ping_interval=None).
         use_builtin_ping = "binance" in self.url.lower()
         async with websockets.connect(
             self.url,
             ping_interval=20 if use_builtin_ping else None,
+            ping_timeout=None,
             open_timeout=10,
             close_timeout=5,
         ) as ws:
             self._connected = True
+            session_start = time.time()
+            session_msg_count = 0
             logger.info("RTDS connected url={}", self.url)
 
             # Start PING sender as a sibling task (only for non-Binance endpoints)
@@ -325,18 +399,44 @@ class RTDSClient:
                 while True:
                     try:
                         raw = await asyncio.wait_for(ws.recv(), timeout=RECV_TIMEOUT_SECONDS)
+                        before = self._message_count
                         self._parse_message(raw)
+                        if self._message_count > before:
+                            session_msg_count += 1
+                        # Reply to Binance application-level ping heartbeat.
+                        # Binance sends {"ping": ts}; if we don't reply with
+                        # {"pong": ts} it closes the connection after ~10 min.
+                        if self._pending_pong is not None:
+                            try:
+                                await ws.send(json.dumps({"pong": self._pending_pong}))
+                            except Exception:
+                                pass  # will reconnect naturally if send fails
+                            self._pending_pong = None
                     except asyncio.TimeoutError:
-                        # No message within timeout — log staleness but keep going
+                        # No message arrived for RECV_TIMEOUT_SECONDS.
+                        # For BTC aggTrade this should never happen under normal conditions
+                        # (BTC trades many times per second).  Log as WARNING so we see
+                        # silent data droughts in production.
                         snap = self.snapshot()
-                        logger.debug(
-                            "RTDS recv timeout staleness=%.1fs", snap.staleness_seconds()
+                        logger.warning(
+                            "RTDS recv timeout — no message for {:.0f}s  "
+                            "staleness={:.1f}s  msgs_this_session={}  url={}",
+                            RECV_TIMEOUT_SECONDS, snap.staleness_seconds(),
+                            session_msg_count, self.url,
                         )
             finally:
                 ping_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await ping_task
                 self._connected = False
+                # Reset local receive timestamp so the feed immediately looks
+                # stale after disconnect — prevents stale prices from being used
+                # while the reconnect is in progress.
+                self._last_received_at = 0.0
+                logger.info(
+                    "RTDS session ended  url={}  msgs={}  duration={:.1f}s",
+                    self.url, session_msg_count, time.time() - session_start,
+                )
 
     async def _ping_loop(self, ws: Any, skip: bool = False) -> None:
         """Send text PING messages every ``ping_interval`` seconds (legacy endpoints only)."""

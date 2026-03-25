@@ -10,11 +10,18 @@ class ShadowExecutionClient:
 
     This class mirrors the small subset of the Polymarket client API that the
     BracketExecutor uses, but it never touches the wallet. Instead, every
-    order is evaluated against a fresh orderbook snapshot at submission time.
+    order is evaluated against a fresh orderbook snapshot at submission time
+    (FOK orders) or at each polling tick (GTC passive resting orders).
 
-    The goal is not to predict queue dynamics perfectly. The goal is to answer
-    the same question live FOK logic asks:
+    FOK simulation:
       "Could this order have crossed the book and filled right now?"
+
+    GTC/passive simulation:
+      On every get_order_status() poll, fetch the live orderbook and check
+      whether the current best price has crossed the resting limit price.
+      If yes, sweep available marketable depth and simulate the fill exactly
+      as the exchange would.  This ensures shadow mode is faithful to live
+      mode for the Phase 2 resting bracket leg.
     """
 
     execution_mode = "shadow"
@@ -79,6 +86,9 @@ class ShadowExecutionClient:
                 client_order_id=client_order_id,
             )
         else:
+            # Passive GTC / resting limit order.  Status starts as LIVE;
+            # get_order_status() will simulate fills by checking the live
+            # orderbook on each poll tick (see _check_passive_fill).
             payload = {
                 "exchange_order_id": order_id,
                 "status": "LIVE",
@@ -92,7 +102,7 @@ class ShadowExecutionClient:
                 "token_id": token_id,
                 "raw": {
                     "mode": "shadow",
-                    "reason": "PASSIVE_LIMIT_NOT_SIMULATED",
+                    "reason": "PASSIVE_LIMIT_PENDING",
                 },
             }
         self._orders[order_id] = dict(payload)
@@ -172,10 +182,89 @@ class ShadowExecutionClient:
             },
         }
 
+    async def _check_passive_fill(self, order: dict[str, Any]) -> None:
+        """
+        Simulate a GTC resting order fill against the current live orderbook.
+
+        Called every tick from get_order_status() while the order is LIVE.
+        A BUY order fills when the best ask drops to/below the resting price.
+        A SELL order fills when the best bid rises to/above the resting price.
+        Sweeps all marketable depth, matching live exchange behaviour.
+        Updates the order dict in-place on fill.
+        """
+        token_id = order.get("token_id")
+        resting_price = float(order.get("price") or 0.0)
+        size = float(order.get("size") or 0.0)
+        side = order.get("side", "BUY")
+
+        if not token_id or resting_price <= 0 or size <= 0:
+            return
+
+        try:
+            orderbook = await self._client.get_orderbook(token_id)
+        except Exception:
+            return  # can't fetch book — leave LIVE, retry next tick
+
+        if side == "BUY":
+            levels = orderbook.asks
+            def marketable(lp: float) -> bool:
+                return lp <= resting_price
+        else:
+            levels = orderbook.bids
+            def marketable(lp: float) -> bool:
+                return lp >= resting_price
+
+        if not levels:
+            return
+
+        best_price = float(levels[0].price)
+        if not marketable(best_price):
+            return  # price hasn't crossed the resting level yet
+
+        # Sweep marketable depth
+        remaining = size
+        spent = 0.0
+        filled = 0.0
+        for level in levels:
+            level_price = float(level.price)
+            level_size = float(level.size)
+            if not marketable(level_price):
+                break
+            take = min(remaining, level_size)
+            if take <= 0:
+                continue
+            spent += take * level_price
+            filled += take
+            remaining -= take
+            if remaining <= 1e-9:
+                break
+
+        if filled <= 0:
+            return
+
+        matched = remaining <= 1e-9
+        avg_price = spent / filled if filled > 0 else resting_price
+
+        order["status"] = "MATCHED" if matched else "PARTIAL"
+        order["filled_size"] = round(filled, 6)
+        order["average_fill_price"] = round(avg_price, 6)
+        order["remaining_size"] = round(max(size - filled, 0.0), 6)
+        order["raw"] = {
+            "mode": "shadow",
+            "reason": "PASSIVE_LIMIT_SIMULATED_FILL",
+            "resting_price": round(resting_price, 6),
+            "fill_price": round(avg_price, 6),
+            "fill_size": round(filled, 6),
+            "matched": matched,
+        }
+
     async def get_order_status(self, exchange_order_id: str) -> dict[str, Any]:
         order = self._orders.get(exchange_order_id)
         if order is None:
             raise RuntimeError(f"Unknown shadow order: {exchange_order_id}")
+        # For passive GTC orders still LIVE, check live orderbook for fill.
+        if order.get("status") == "LIVE":
+            await self._check_passive_fill(order)
         return dict(order)
 
     async def get_orderbook(self, token_id: str):

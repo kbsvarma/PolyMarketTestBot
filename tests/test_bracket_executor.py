@@ -595,6 +595,7 @@ def test_hard_exit_uses_fee_aware_realized_pnl(tmp_path, monkeypatch) -> None:
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000.0
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
@@ -637,7 +638,10 @@ def test_hard_exit_prefers_bid_side_for_trigger_and_exit_model(tmp_path, monkeyp
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000.0
+    # Live bid stack drives exit pricing — set orderbook so top bid == stop price.
+    client.orderbook.bids = [OrderbookLevel(price=0.50, size=20.0)]
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.60, no_ask=0.60, yes_bid=0.51, no_bid=0.51))
@@ -670,7 +674,9 @@ def test_hard_exit_tries_stop_price_before_market_through(tmp_path, monkeypatch)
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
+    client.orderbook.bids = [OrderbookLevel(price=0.50, size=20.0)]
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.52, no_ask=0.52))
@@ -714,7 +720,9 @@ def test_hard_exit_retries_lower_if_stop_price_misses(tmp_path, monkeypatch) -> 
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
+    client.orderbook.bids = [OrderbookLevel(price=0.50, size=20.0), OrderbookLevel(price=0.48, size=20.0)]
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.50, no_ask=0.50))
@@ -759,7 +767,9 @@ def test_hard_exit_stays_at_stop_price_when_market_through_disabled(tmp_path, mo
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
+    client.orderbook.bids = [OrderbookLevel(price=0.50, size=20.0)]
 
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.48, no_ask=0.48))
@@ -787,6 +797,7 @@ def test_hard_exit_does_not_run_after_window_close(tmp_path, monkeypatch) -> Non
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 1_050.0
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
@@ -838,23 +849,27 @@ def test_hard_exit_retries_on_later_tick_after_unfilled_stop(tmp_path, monkeypat
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
+    # Live bid stack: both [0.50, 0.48] attempted per tick (market_through_cents=0.02)
+    client.orderbook.bids = [OrderbookLevel(price=0.50, size=20.0), OrderbookLevel(price=0.48, size=20.0)]
 
+    # Live bid stack drives attempt prices; on full failure last_attempt_ts is
+    # reset to 0, so the next tick retries immediately (no cooldown delay).
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.50, no_ask=0.50))
+    # Both [0.50, 0.48] attempted in tick 1 — both CANCELLED. 2 calls total.
+    assert len(client.sell_calls) == 2
     assert pos.phase == BracketPhase.PHASE1_FILLED
     assert pos.hard_exit_fill_price == 0.0
 
+    # Tick 2: last_attempt_ts was reset to 0 on failure — retries immediately.
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_051.0)
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.49, no_ask=0.49))
-    assert len(client.sell_calls) == 2
-    assert pos.phase == BracketPhase.PHASE1_FILLED
-
-    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_053.5)
-    asyncio.run(executor._check_hard_exit(pos, yes_ask=0.49, no_ask=0.49))
+    # 3rd result (MATCHED at fill_price=0.48) fills at first attempt price (0.50).
+    assert len(client.sell_calls) == 3
     assert pos.phase == BracketPhase.HARD_EXITED
     assert pos.hard_exit_fill_price == 0.48
-    assert len(client.sell_calls) == 3
 
 
 def test_hard_exit_steps_down_within_same_tick_when_50c_does_not_fill(tmp_path, monkeypatch) -> None:
@@ -891,7 +906,10 @@ def test_hard_exit_steps_down_within_same_tick_when_50c_does_not_fill(tmp_path, 
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
+    # fallback_step_cents=0.02: live bid stack provides [0.50, 0.48] for same-tick step-down
+    client.orderbook.bids = [OrderbookLevel(price=0.50, size=20.0), OrderbookLevel(price=0.48, size=20.0)]
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.48, no_ask=0.48))
@@ -907,7 +925,7 @@ def test_hard_exit_steps_down_within_same_tick_when_fak_no_match_error_occurs(
     client = _DummyClient()
     client.orderbook = OrderbookSnapshot(
         token_id="yes-1",
-        bids=[OrderbookLevel(price=0.49, size=20.0)],
+        bids=[OrderbookLevel(price=0.50, size=20.0), OrderbookLevel(price=0.48, size=20.0)],
         asks=[OrderbookLevel(price=0.58, size=20.0)],
     )
     client.positions = [
@@ -945,6 +963,7 @@ def test_hard_exit_steps_down_within_same_tick_when_fak_no_match_error_occurs(
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
@@ -997,6 +1016,7 @@ def test_hard_exit_can_fill_across_visible_depth_fok_chunks(tmp_path, monkeypatc
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
@@ -1009,7 +1029,8 @@ def test_hard_exit_can_fill_across_visible_depth_fok_chunks(tmp_path, monkeypatc
     assert round(pos.hard_exit_fill_price, 3) == 0.488
     assert [call["price"] for call in client.sell_calls] == [0.50, 0.48]
     assert all(call["entry_style"] == "FOLLOW_TAKER_PARTIAL" for call in client.sell_calls)
-    assert client.allowance_refresh_calls == ["yes-1", "yes-1"]
+    # Allowance is refreshed once before the attempt loop (not per-price-level)
+    assert client.allowance_refresh_calls == ["yes-1"]
 
 
 def test_hard_exit_treats_tiny_residual_as_dust_and_stops_retrying(tmp_path, monkeypatch) -> None:
@@ -1042,6 +1063,7 @@ def test_hard_exit_treats_tiny_residual_as_dust_and_stops_retrying(tmp_path, mon
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
@@ -1086,6 +1108,7 @@ def test_hard_exit_retries_allowance_failures_then_sells(tmp_path, monkeypatch) 
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
@@ -1095,7 +1118,8 @@ def test_hard_exit_retries_allowance_failures_then_sells(tmp_path, monkeypatch) 
     assert pos.hard_exit_fill_price == 0.50
     assert len(client.sell_calls) == 2
     assert client.refresh_live_order_session_calls == 1
-    assert client.allowance_refresh_calls == ["yes-1", "yes-1", "yes-1"]
+    # Allowance refreshed: once before the attempt loop, once on allowance failure
+    assert client.allowance_refresh_calls == ["yes-1", "yes-1"]
 
 
 def test_hard_exit_caps_sell_size_to_visible_position_after_allowance_failure(tmp_path, monkeypatch) -> None:
@@ -1130,6 +1154,7 @@ def test_hard_exit_caps_sell_size_to_visible_position_after_allowance_failure(tm
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
@@ -1178,6 +1203,7 @@ def test_hard_exit_uses_visible_position_when_book_precheck_shows_no_depth(tmp_p
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000.0
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
 
@@ -1219,6 +1245,7 @@ def test_hard_exit_uses_actual_reported_partial_fill_size(tmp_path, monkeypatch)
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000.0
     pos.p1_shares = 3.0
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
@@ -1265,7 +1292,9 @@ def test_hard_exit_high_entry_bucket_uses_tighter_stop(tmp_path, monkeypatch) ->
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
+    client.orderbook.bids = [OrderbookLevel(price=0.54, size=20.0)]
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_040.0)
 
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.54, no_ask=0.54))
@@ -1310,7 +1339,9 @@ def test_hard_exit_high_entry_bucket_ignores_continuation_grace(tmp_path, monkey
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
+    client.orderbook.bids = [OrderbookLevel(price=0.54, size=20.0)]
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_010.0)
 
     asyncio.run(executor._check_hard_exit(pos, yes_ask=0.54, no_ask=0.54))
@@ -1376,6 +1407,7 @@ def test_continuation_stop_grace_skips_early_stop_hit(tmp_path, monkeypatch) -> 
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_010.0)
 
@@ -1411,6 +1443,7 @@ def test_continuation_catastrophic_stop_still_fires_during_grace(tmp_path, monke
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_010.0)
 
@@ -1441,6 +1474,7 @@ def test_continuation_grace_with_catastrophic_disabled_does_not_force_deep_exit(
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_010.0)
 
@@ -1476,6 +1510,7 @@ def test_continuation_stop_fires_normally_after_grace(tmp_path, monkeypatch) -> 
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_031.0)
 
@@ -1503,6 +1538,7 @@ def test_safe_arm_protection_skips_ordinary_stop_for_lag_entries(tmp_path, monke
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     pos.safe_opposite_price = 0.34
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
@@ -1538,6 +1574,7 @@ def test_safe_arm_protection_expires_after_safe_breach(tmp_path, monkeypatch) ->
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     pos.safe_opposite_price = 0.34
     pos.dipped_below_safe_price = True
@@ -1574,6 +1611,7 @@ def test_safe_arm_does_not_suspend_stop_in_default_live_profile(tmp_path, monkey
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     pos.safe_opposite_price = 0.34
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
@@ -1652,6 +1690,7 @@ def test_safe_arm_catastrophic_stop_still_fires_for_lag_entries(tmp_path, monkey
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 2_000
     pos.safe_opposite_price = 0.34
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
@@ -1689,6 +1728,7 @@ def test_safe_arm_still_allows_final_window_loss_exit(tmp_path, monkeypatch) -> 
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.window_close_ts = 1_070.0
     pos.safe_opposite_price = 0.34
     monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_045.0)
@@ -1737,6 +1777,7 @@ def test_shallow_reversal_sell_full_fill_closes_position(tmp_path, monkeypatch) 
     # Simulate post-fill state: Phase 2 armed (safe_opposite_price set) but NOT
     # tightened. Peak was 0.60, price dropped 0.03 → reversal triggered.
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.peak_momentum_price = 0.60
     pos.safe_opposite_price = 0.38   # Phase 2 was armed
@@ -1789,6 +1830,7 @@ def test_shallow_reversal_sell_no_fill_leaves_hard_exit_backstop(tmp_path, monke
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.peak_momentum_price = 0.60
     pos.safe_opposite_price = 0.38   # Phase 2 armed
@@ -1841,6 +1883,7 @@ def test_crossback_stop_full_fill_closes_position(tmp_path, monkeypatch) -> None
     pos = executor.active_positions()[0]
     # Never-armed (Phase 2 was never armed): safe_opposite_price == 0
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.safe_opposite_price = 0.0
     pos.window_close_ts = 2_000.0
@@ -1889,6 +1932,7 @@ def test_crossback_stop_no_fill_leaves_hard_exit_backstop(tmp_path, monkeypatch)
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.safe_opposite_price = 0.0
     pos.window_close_ts = 2_000.0
@@ -1940,6 +1984,7 @@ def test_shallow_reversal_partial_fill_reduces_p1_shares_for_hard_exit(tmp_path,
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.peak_momentum_price = 0.60
     pos.safe_opposite_price = 0.38
@@ -1992,6 +2037,7 @@ def test_crossback_stop_partial_fill_reduces_p1_shares_for_hard_exit(tmp_path, m
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.safe_opposite_price = 0.0
     pos.window_close_ts = 2_000.0
@@ -2042,6 +2088,7 @@ def test_shallow_reversal_allowance_failure_still_attempts_sell(tmp_path, monkey
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.peak_momentum_price = 0.60
     pos.safe_opposite_price = 0.38
@@ -2096,6 +2143,7 @@ def test_crossback_stop_allowance_failure_still_attempts_sell(tmp_path, monkeypa
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.safe_opposite_price = 0.0
     pos.window_close_ts = 2_000.0
@@ -2166,6 +2214,7 @@ def test_shallow_reversal_second_tick_blocked_after_partial_fill(tmp_path, monke
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.peak_momentum_price = 0.60
     pos.safe_opposite_price = 0.38
@@ -2233,6 +2282,7 @@ def test_crossback_stop_second_tick_blocked_after_partial_fill(tmp_path, monkeyp
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.safe_opposite_price = 0.0
     pos.window_close_ts = 2_000.0
@@ -2417,6 +2467,7 @@ def test_phase2_resting_hard_exit_cancels_p2_then_sells_p1(tmp_path, monkeypatch
 
     pos = executor.active_positions()[0]
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_fill_price = 0.58
     pos.p2_resting_order_id = "test-p2-resting-to-cancel"
     pos.p2_order_id = "test-p2-resting-to-cancel"
@@ -2739,6 +2790,7 @@ def test_hard_exit_skips_hedged_shares_after_partial_p2_fill(tmp_path, monkeypat
     pos = executor.active_positions()[0]
     pos.p1_fill_price = 0.58
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_shares = 10.0
     pos.window_close_ts = 2_000.0
     pos.phase = BracketPhase.PHASE1_FILLED
@@ -2860,6 +2912,7 @@ def test_hard_exit_reconciles_partial_resting_fill_on_cancel(
     pos = executor.active_positions()[0]
     pos.p1_fill_price = 0.58
     pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
     pos.p1_shares = 10.0
     pos.window_close_ts = 2_000.0
     # Simulate a live resting P2 order that has been partially filled (3/10 shares)
@@ -2877,7 +2930,11 @@ def test_hard_exit_reconciles_partial_resting_fill_on_cancel(
         "average_fill_price": 0.40,
         "remaining_size": 7.0,
     }
-    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+    # Settlement window is 120s; set time to p1_filled_at + 150s so p1_sell_ready
+    # passes the guard added in the settlement-window fix (prevents hard exit
+    # cancelling resting P2 before sells are unblocked).
+    pos.p1_sell_ready = True
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_150.0)
 
     # mark=0.48 triggers stop (≤ 0.50) from PHASE2_PENDING
     asyncio.run(executor._check_hard_exit(

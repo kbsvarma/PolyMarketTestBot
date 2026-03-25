@@ -398,14 +398,16 @@ class AssetWatcher:
                     self._yes_ask = float(yes_ob.asks[0].price)
                     self._yes_ask_size = float(yes_ob.asks[0].size)
                 else:
-                    self._yes_ask = 0.0
-                    self._yes_ask_size = 0.0
+                    # Empty ask book: estimate from NO side if available
+                    if self._no_ask > 0:
+                        self._yes_ask = max(0.01, round(1.0 - self._no_ask, 2))
+                        self._yes_ask_size = 0.0
+                    else:
+                        self._yes_ask = 0.0
+                        self._yes_ask_size = 0.0
             except Exception as exc:
-                logger.debug("YES orderbook fetch failed asset={} error={}", self.asset, exc)
-                self._yes_bid = 0.0
-                self._yes_bid_size = 0.0
-                self._yes_ask = 0.0
-                self._yes_ask_size = 0.0
+                logger.debug("YES orderbook fetch failed — keeping last known price asset={} error={}", self.asset, exc)
+                # Preserve last-known prices on transient API failure (don't reset to 0)
 
         # Fetch NO orderbook
         if self._no_token_id:
@@ -421,14 +423,16 @@ class AssetWatcher:
                     self._no_ask = float(no_ob.asks[0].price)
                     self._no_ask_size = float(no_ob.asks[0].size)
                 else:
-                    self._no_ask = 0.0
-                    self._no_ask_size = 0.0
+                    # Empty ask book: estimate from YES side if available
+                    if self._yes_ask > 0:
+                        self._no_ask = max(0.01, round(1.0 - self._yes_ask, 2))
+                        self._no_ask_size = 0.0
+                    else:
+                        self._no_ask = 0.0
+                        self._no_ask_size = 0.0
             except Exception as exc:
-                logger.debug("NO orderbook fetch failed asset={} error={}", self.asset, exc)
-                self._no_bid = 0.0
-                self._no_bid_size = 0.0
-                self._no_ask = 0.0
-                self._no_ask_size = 0.0
+                logger.debug("NO orderbook fetch failed — keeping last known price asset={} error={}", self.asset, exc)
+                # Preserve last-known prices on transient API failure (don't reset to 0)
 
         self._last_price_ts = time.time()
 

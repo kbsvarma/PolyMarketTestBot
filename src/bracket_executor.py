@@ -191,6 +191,10 @@ class BracketPosition:
     rescue_filled_shares:     float = 0.0   # total opposite shares rescued so far
     rescue_weighted_cost:     float = 0.0   # sum(price × shares) for weighted avg
     rescue_last_attempt_ts:   float = 0.0   # cooldown tracker between retry attempts
+    # True when the initial gap at rescue detection was >= rescue_deep_cross_ceiling_bypass_cents.
+    # When set, the price ceiling check is bypassed entirely — we execute at whatever the
+    # market offers rather than waiting indefinitely while unhedged.
+    rescue_deep_cross:        bool  = False
 
     # ── BTC tick buffer (for early rescue / Phase 2 BTC-lead detection) ──────
     # Stores (timestamp, btc_price) tuples from each poll cycle once Phase 1
@@ -1097,6 +1101,15 @@ class BracketExecutor:
                     ema_pct = getattr(event, "btc_ema_trend_pct", 0.0)
                     return True, f"EMA_CONTRA:{event.momentum_side}_vs_{ema_trend}({ema_pct*100:.3f}%)"
 
+        # 5. Minimum confidence score gate
+        # Data (Mar 25 full day, 47 trades): conf=5 → -$3.15 net, conf≥6 → +$6.40 net.
+        # Set entry_filter_min_confidence_score: 0 in config to disable.
+        _min_conf = int(getattr(self._cfg, "entry_filter_min_confidence_score", 0))
+        if _min_conf > 0:
+            _sig_conf = int(getattr(event, "confidence_score", 5))
+            if _sig_conf < _min_conf:
+                return True, f"LOW_CONFIDENCE:{_sig_conf}<{_min_conf}"
+
         return False, ""
 
     # ================================================================== #
@@ -1994,10 +2007,9 @@ class BracketExecutor:
                     continue  # hedge fired → BRACKET_COMPLETE, skip all exit layers
 
                 # Rescue bracket — fires when momentum side falls rescue_trigger_drop_cents
-                # below entry.  Buys opposite with USDC in tranches until balanced.
-                # Once rescue_triggered, all sell-based exits are suppressed — we commit
-                # to the bracket approach (buy NO) instead of selling YES tokens.
-                await self._check_rescue_bracket(pos, yes_ask, no_ask)
+                # below entry.  Smart exit: sells YES tokens when p1_sell_ready (saves
+                # ~30-50% vs buy-NO via spread math), otherwise buys opposite with USDC.
+                await self._check_rescue_bracket(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
                 if pos.phase != BracketPhase.PHASE1_FILLED:
                     continue  # rescue complete → BRACKET_COMPLETE
 
@@ -2037,7 +2049,7 @@ class BracketExecutor:
                     and not pos.hard_exit_reason
                     and not pos.early_exit_partial_reason
                 ):
-                    await self._check_phase2(pos, yes_ask, no_ask)
+                    await self._check_phase2(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
 
             elif pos.phase == BracketPhase.PHASE2_PENDING and pos.p2_resting_order_id:
                 # Resting Phase 2 order is live: poll fill status each tick.
@@ -2197,8 +2209,18 @@ class BracketExecutor:
         )
         fill_size  = float(result.get("filled_size") or result.get("size") or 0.0)
         status     = str(result.get("status") or "").upper()
+        _is_filled_status = ("MATCHED" in status or "FILLED" in status)
 
-        if fill_size < 1e-6 or ("MATCHED" not in status and "FILLED" not in status):
+        # CRITICAL: MATCHED/FILLED with missing fill_size → infer full fill, never retry
+        if _is_filled_status and fill_size < 1e-6:
+            logger.warning(
+                "BracketExecutor: settlement hedge MATCHED but fill_size=0 — "
+                "inferring full fill  shares={:.2f}  position_id={}",
+                shares, pos.position_id,
+            )
+            fill_size = shares
+
+        if not _is_filled_status:
             logger.warning(
                 "BracketExecutor: settlement hedge FOK not filled — will retry  "
                 "asset={}  status={}  target_price={:.4f}  stage={}  position_id={}",
@@ -2384,29 +2406,38 @@ class BracketExecutor:
         pos: BracketPosition,
         yes_ask: float,
         no_ask: float,
+        *,
+        yes_bid: float = 0.0,
+        no_bid: float = 0.0,
     ) -> None:
         """
         Rescue bracket: when the momentum side falls rescue_trigger_drop_cents
-        below entry, buy the OPPOSITE side with USDC in tranches until balanced.
+        below entry, exit the position using the cheapest available path:
+
+          Path A — SELL momentum side (preferred when p1_sell_ready and cheaper):
+            Sell YES tokens at current bid via FAK.  Locks in realized PnL immediately.
+            Always cheaper than buying NO when YES_bid + NO_ask > 1.00 (always true).
+            Only available once tokens have settled on-chain (p1_sell_ready=True, ~120s).
+            For BTC fast-rescue (5-20s), tokens not settled → falls through to Path B.
+
+          Path B — BUY opposite side (fallback / fast-rescue path):
+            Buy NO with USDC in tranches until position is balanced.
+            Used when tokens haven't settled, or sell attempt fails/partially fills.
 
         Design:
           • Trigger: momentum_ask <= entry - rescue_trigger_drop_cents (default 4c)
-          • Action:  sweep opposite ask book, buying remaining_shares each attempt
+          • Smart:   compare sell_loss=(entry-YES_bid) vs buy_loss=(entry+NO_ask-1)
+                     sell-YES wins when YES_bid + NO_ask > 1.0 (market-maker spread, always true)
           • Stop:    when rescue_filled_shares >= p1_shares - 0.5 (fractional tolerance)
-          • Ceiling: opposite_ask must be <= rescue_max_no_price (default 0.65)
-            — prevents over-paying in extreme crashes while still completing the fill
+          • Ceiling: opposite_ask must be <= rescue_max_no_price (default 0.52)
           • Retry:   every 2 seconds until balanced
-          • On completion: wire avg fill into p2 fields → BRACKET_COMPLETE
-            → on_window_close settlement handles PnL with no further code changes
+          • On sell completion: HARD_EXITED with realized PnL
+          • On buy completion: wire avg fill into p2 fields → BRACKET_COMPLETE
 
-        Unlike settlement hedge (only fires when p1_sell_ready=False), rescue fires
-        any time after Phase 1 fill — it is the primary loss-capping mechanism.
-        Unlike hard exit (sells YES tokens, 60-90s delay), rescue buys NO with USDC
-        (immediate), then lets Polymarket settlement pay one side at $1/share.
-
-        Max loss = (p1_fill + avg_rescue_fill - 1.00) × rescued_shares
+        Max loss (buy path) = (p1_fill + avg_rescue_fill - 1.00) × rescued_shares
         Example: YES@0.58 + NO@0.46 = 1.04 → max loss = $0.40 on 10 shares
-                 vs catastrophic hard exit at fill=0.03 → loss = $5.45
+        Max loss (sell path) = (entry - sell_fill) × shares
+        Example: entry@0.58 sold@0.55 → loss = $0.30 on 10 shares
         """
         if pos.phase != BracketPhase.PHASE1_FILLED:
             return
@@ -2427,6 +2458,29 @@ class BracketExecutor:
         rescue_cooldown = 2.0
 
         trigger_threshold = round(entry - trigger_drop, 4)
+
+        # ── Phase 2 suppression: defer to peak-reversal when safe_y is armed ──
+        # OG design: once safe_y has armed, Phase 2 peak-reversal owns the exit.
+        # Rescue front-running Phase 2 buys the opposite side at an already-
+        # expensive price and permanently blocks the cheap harvest path.
+        # Only bypass this suppression if bracket cost is already catastrophic
+        # (>cap+8c), meaning even Phase 2 can no longer produce a good outcome.
+        if (
+            pos.safe_opposite_price > 0                               # safe_y armed
+            and bool(getattr(self._cfg, "phase2_peak_reversal_mode", False))
+            and pos.p2_last_attempt_ts <= 0                           # Phase 2 not yet placed
+            and not pos.p2_resting_order_id
+        ):
+            _suppress_bc_cap = float(getattr(self._cfg, "rescue_max_bracket_cost", 0.0) or 0.0)
+            _projected_bc    = round(entry + opposite_ask, 4)
+            _catastrophic    = _suppress_bc_cap > 0 and _projected_bc > _suppress_bc_cap + 0.08
+            if not _catastrophic:
+                logger.debug(
+                    "BracketExecutor: rescue deferred — Phase 2 armed at safe_y={:.3f}  "
+                    "asset={}  opp={:.3f}  bc_proj={:.3f}  position_id={}",
+                    pos.safe_opposite_price, pos.asset, opposite_ask, _projected_bc, pos.position_id,
+                )
+                return
 
         # ── BTC early rescue trigger ─────────────────────────────────────
         # When btc_rescue_early_enabled=true we bypass the Polymarket
@@ -2507,12 +2561,19 @@ class BracketExecutor:
                     # Backdate the clock so confirmation is satisfied on the very next tick.
                     # Avoids 1s wait while price crashes further (e.g. sudden 10c jump).
                     pos.rescue_threshold_hit_at = now_ts - confirm_secs
+                    # If gap is deep enough, flag for ceiling bypass so rescue executes
+                    # immediately at market instead of spinning until ask drops to ceiling.
+                    _dc_bypass_cents = float(
+                        getattr(self._cfg, "rescue_deep_cross_ceiling_bypass_cents", 0.06)
+                    )
+                    if gap_below_trigger >= _dc_bypass_cents:
+                        pos.rescue_deep_cross = True
                     logger.info(
                         "BracketExecutor: ⏱ RESCUE deep cross — instant confirm  "
                         "asset={}  entry={:.4f}  momentum_now={:.4f}  trigger={:.4f}  "
-                        "gap={:.2f}c  position_id={}",
+                        "gap={:.2f}c  ceiling_bypass={}  position_id={}",
                         pos.asset, entry, momentum_ask, trigger_threshold,
-                        gap_below_trigger * 100, pos.position_id,
+                        gap_below_trigger * 100, pos.rescue_deep_cross, pos.position_id,
                     )
                 else:
                     # Just crossed — start normal confirmation clock
@@ -2558,14 +2619,60 @@ class BracketExecutor:
             # Balanced within tolerance — should have transitioned already
             return
 
-        # Price ceiling: if opposite side is too expensive, wait (retry next tick)
-        if opposite_ask > max_opp_price:
-            logger.debug(
-                "BracketExecutor: rescue waiting — opposite price above ceiling  "
+        # Price ceiling: gates buy-NO path only.
+        # If sell path is available (tokens settled, p1_sell_ready=True), bypass ceiling
+        # and proceed to Path A (sell-position).  When ceiling blocks buy-NO AND sell
+        # is not yet ready, spin in the waiting loop as before.
+        _momentum_bid   = yes_bid if pos.momentum_side == "YES" else no_bid
+        _sell_path_ready = (
+            pos.p1_sell_ready
+            and _momentum_bid > 0
+            and bool(pos.p1_token_id)
+        )
+        _ceiling_blocked = opposite_ask > max_opp_price and not pos.rescue_deep_cross
+        if opposite_ask > max_opp_price and pos.rescue_deep_cross:
+            # Deep cross detected on entry (gap >= rescue_deep_cross_ceiling_bypass_cents).
+            # Bypass the ceiling entirely — being unhedged while the market runs away is
+            # far worse than paying a few extra cents for the rescue buy.
+            logger.info(
+                "BracketExecutor: ⚡ rescue ceiling BYPASSED (deep cross)  "
                 "asset={}  opposite_ask={:.4f}  ceiling={:.4f}  position_id={}",
                 pos.asset, opposite_ask, max_opp_price, pos.position_id,
             )
-            return
+        if _ceiling_blocked:
+            if not _sell_path_ready:
+                logger.debug(
+                    "BracketExecutor: rescue waiting — opposite price above ceiling  "
+                    "asset={}  opposite_ask={:.4f}  ceiling={:.4f}  position_id={}",
+                    pos.asset, opposite_ask, max_opp_price, pos.position_id,
+                )
+                return
+            # Sell path available — bypass ceiling; buy-NO will be skipped below
+            logger.info(
+                "BracketExecutor: 🔄 rescue ceiling blocked ({:.4f}>{:.4f}) but "
+                "sell-path ready — forcing sell-position exit  asset={}  position_id={}",
+                opposite_ask, max_opp_price, pos.asset, pos.position_id,
+            )
+
+        # ── Dynamic bracket-cost cap ──────────────────────────────────────
+        # If rescue would guarantee a loss beyond rescue_max_bracket_cost,
+        # skip this tick. rescue_triggered stays True so the bot re-checks
+        # each tick — if opposite price improves rescue executes at a better
+        # price; if the window closes without rescue the position settles as
+        # a first-leg result (potential win if direction was correct).
+        # Dynamic bracket-cost cap only applies to buy-NO path (ceiling not blocked).
+        # When sell-path is forced (ceiling blocked), skip cost cap — sell doesn't
+        # add to bracket cost, it just exits the position.
+        _max_rescue_bc = float(getattr(self._cfg, "rescue_max_bracket_cost", 0.0) or 0.0)
+        if _max_rescue_bc > 0 and not _ceiling_blocked:
+            _projected_bc = round(entry + opposite_ask, 4)
+            if _projected_bc > _max_rescue_bc:
+                logger.info(
+                    "BracketExecutor: ⛔ RESCUE COST-CAP — bracket {:.3f} > max {:.3f}  "
+                    "asset={}  entry={:.3f}  opp={:.3f}  position_id={}",
+                    _projected_bc, _max_rescue_bc, pos.asset, entry, opposite_ask, pos.position_id,
+                )
+                return
 
         # Cooldown between attempts
         now_ts = time.time()
@@ -2584,6 +2691,155 @@ class BracketExecutor:
             return
 
         pos.rescue_last_attempt_ts = now_ts
+
+        # ── Path A: Sell momentum side (cheaper than buying NO via spread math) ──
+        #
+        # YES_bid + NO_ask > 1.00 always (market-maker spread).  This means:
+        #   sell_loss = entry - YES_bid
+        #   buy_loss  = entry + NO_ask - 1.0
+        #   sell wins when YES_bid + NO_ask > 1.0  ← always true
+        #
+        # Constraint: tokens take ~120s to credit on-chain.  Before that, the API
+        # rejects sell orders.  BTC fast-rescue fires at 5-20s → tokens not ready
+        # → skip to Path B.  Slow-decline rescues (>120s) can use sell path.
+        #
+        # Partial sell: shares sold have PnL locked; remaining shares fall through
+        # to Path B (buy-NO) on this same tick or the next rescue retry.
+        momentum_bid = yes_bid if pos.momentum_side == "YES" else no_bid
+        _can_sell_rescue = (
+            pos.p1_sell_ready                   # tokens credited on-chain (~120s)
+            and momentum_bid > 0                 # have a sellable bid price
+            and pos.p1_token_id                  # have the token ID to sell
+        )
+        if _can_sell_rescue:
+            _sell_loss = round(entry - momentum_bid, 4)
+            _buy_loss  = round(entry + opposite_ask - 1.0, 4)
+            logger.info(
+                "BracketExecutor: 🔀 Rescue smart exit  asset={}  "
+                "sell_loss={:.4f}  buy_loss={:.4f}  sell_bid={:.4f}  opp_ask={:.4f}  "
+                "p1_sell_ready={}  position_id={}",
+                pos.asset, _sell_loss, _buy_loss, momentum_bid, opposite_ask,
+                pos.p1_sell_ready, pos.position_id,
+            )
+            if _sell_loss < _buy_loss or _ceiling_blocked:
+                # Selling is cheaper — OR buy-NO is ceiling-blocked (sell is only option)
+                _sell_price = round(momentum_bid, 2)
+                self._audit({
+                    "type": "RESCUE_SELL_ATTEMPT",
+                    "position_id": pos.position_id,
+                    "asset": pos.asset,
+                    "entry": round(entry, 4),
+                    "sell_price": _sell_price,
+                    "sell_loss": _sell_loss,
+                    "buy_loss": _buy_loss,
+                    "shares": round(shares_needed, 4),
+                    "p1_sell_ready": pos.p1_sell_ready,
+                    "execution_mode": self.execution_mode,
+                    "ts": now_ts,
+                    "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+                })
+                logger.info(
+                    "BracketExecutor: 💰 Rescue SELL chosen  asset={}  "
+                    "sell@{:.4f}  saves={:.4f}/share vs buy-NO  shares={:.2f}  position_id={}",
+                    pos.asset, _sell_price, _buy_loss - _sell_loss, shares_needed, pos.position_id,
+                )
+                try:
+                    _sell_result = await self._client.place_sell_order(
+                        token_id=pos.p1_token_id,
+                        price=_sell_price,
+                        size=shares_needed,
+                        entry_style="FOLLOW_TAKER",
+                    )
+                except Exception as _sell_exc:
+                    logger.warning(
+                        "BracketExecutor: rescue sell order failed — falling back to buy-NO  "
+                        "asset={}  sell_price={:.4f}  error={}  position_id={}",
+                        pos.asset, _sell_price, _sell_exc, pos.position_id,
+                    )
+                    _sell_result = None
+
+                if _sell_result:
+                    _sell_status    = str(_sell_result.get("status") or "").upper()
+                    _sell_fill_px   = float(
+                        _sell_result.get("average_fill_price")
+                        or _sell_result.get("price")
+                        or _sell_price
+                    )
+                    _sell_fill_size = float(
+                        _sell_result.get("filled_size") or _sell_result.get("size") or 0.0
+                    )
+                    _sell_filled = (
+                        _sell_fill_size > 0
+                        and ("MATCHED" in _sell_status or "FILLED" in _sell_status)
+                    )
+                    if _sell_filled:
+                        # Compute realized PnL for the sold shares
+                        _entry_cost    = entry * (1.0 + taker_fee(entry, category="crypto price"))
+                        _exit_proceeds = _sell_fill_px * (1.0 - taker_fee(_sell_fill_px, category="crypto price"))
+                        _sell_pnl      = round((_exit_proceeds - _entry_cost) * _sell_fill_size, 4)
+                        _remaining     = round(max(0.0, shares_needed - _sell_fill_size), 6)
+
+                        pos.actual_pnl_usd          += _sell_pnl
+                        pos.hard_exit_filled_shares  = round(
+                            (pos.hard_exit_filled_shares or 0.0) + _sell_fill_size, 6
+                        )
+                        pos.hard_exit_fill_price     = _sell_fill_px
+                        pos.hard_exit_reason         = "RESCUE_SELL_EXIT"
+                        pos.rescue_filled_at         = now_ts
+
+                        self._audit({
+                            "type": "RESCUE_SELL_FILLED",
+                            "position_id": pos.position_id,
+                            "asset": pos.asset,
+                            "entry": round(entry, 4),
+                            "sell_fill_price": round(_sell_fill_px, 4),
+                            "sell_fill_size": round(_sell_fill_size, 4),
+                            "pnl": _sell_pnl,
+                            "remaining_shares": round(_remaining, 4),
+                            "saved_vs_buy_no": round((_buy_loss - _sell_loss) * _sell_fill_size, 4),
+                            "execution_mode": self.execution_mode,
+                            "ts": now_ts,
+                            "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+                        })
+
+                        if _remaining <= 0.5:
+                            # Full sell — exit cleanly
+                            pos.p1_shares = 0.0
+                            pos.phase     = BracketPhase.HARD_EXITED
+                            logger.info(
+                                "BracketExecutor: ✅ Rescue SELL complete  asset={}  "
+                                "sold@{:.4f}  size={:.2f}  pnl=${:.4f}  "
+                                "saved=${:.4f} vs buy-NO  position_id={}",
+                                pos.asset, _sell_fill_px, _sell_fill_size, _sell_pnl,
+                                (_buy_loss - _sell_loss) * _sell_fill_size, pos.position_id,
+                            )
+                            return
+                        else:
+                            # Partial sell — reduce p1_shares and fall through to
+                            # buy-NO for remaining shares on this same attempt.
+                            pos.p1_shares = _remaining
+                            shares_needed = _remaining
+                            logger.info(
+                                "BracketExecutor: ⚡ Rescue SELL partial {:.2f}/{:.2f}  "
+                                "pnl=${:.4f} locked  buying NO for {:.2f} remaining  "
+                                "asset={}  position_id={}",
+                                _sell_fill_size, pos.p1_shares + _sell_fill_size,
+                                _sell_pnl, _remaining, pos.asset, pos.position_id,
+                            )
+                            # Fall through to buy-NO for remaining shares below
+                    else:
+                        logger.info(
+                            "BracketExecutor: Rescue sell zero fill — falling back to buy-NO  "
+                            "asset={}  status={}  sell_price={:.4f}  position_id={}",
+                            pos.asset, _sell_status, _sell_price, pos.position_id,
+                        )
+                        # Fall through to buy-NO below
+
+        # When ceiling is blocked but sell path was attempted above, do NOT fall
+        # through to buy-NO (it would FOK-fail at the blocked ceiling anyway).
+        # Return and let the next tick re-evaluate.
+        if _ceiling_blocked:
+            return
 
         # FAK sweep: determine the fill-price ceiling for this rescue attempt.
         #
@@ -2615,6 +2871,17 @@ class BracketExecutor:
                 "{:.3f} + {:.0f}c buffer = {:.3f}  (max_opp={:.3f})  position_id={}",
                 pos.btc_rescue_opp_ask_snapshot, _btc_fill_slippage * 100,
                 target_price, max_opp_price, pos.position_id,
+            )
+        elif pos.rescue_deep_cross:
+            # Deep cross ceiling bypassed — follow the actual ask + small buffer.
+            # We already passed the ceiling gate above, so fill at market regardless
+            # of what max_opp_price says.  Cap at 0.99 to avoid absurd prices.
+            _dc_slippage = float(getattr(self._cfg, "rescue_deep_cross_slippage_cents", 0.02))
+            target_price = min(round(opposite_ask + _dc_slippage, 2), 0.99)
+            logger.info(
+                "BracketExecutor: ⚡ deep cross rescue — market-following price  "
+                "opposite_ask={:.4f}  slippage={:.0f}c  target={:.4f}  position_id={}",
+                opposite_ask, _dc_slippage * 100, target_price, pos.position_id,
             )
         else:
             target_price = min(round(max_opp_price, 2), 0.99)
@@ -2660,8 +2927,20 @@ class BracketExecutor:
         )
         fill_size  = float(result.get("filled_size") or result.get("size") or 0.0)
         status     = str(result.get("status") or "").upper()
+        is_filled_status = ("MATCHED" in status or "FILLED" in status)
 
-        if fill_size < 1e-6 or ("MATCHED" not in status and "FILLED" not in status):
+        # CRITICAL: if API returns MATCHED/FILLED but fill_size missing from response,
+        # treat as full fill. Never retry a MATCHED order — duplicate orders cause
+        # massive position overshoot (153 shares instead of 10).
+        if is_filled_status and fill_size < 1e-6:
+            logger.warning(
+                "BracketExecutor: rescue MATCHED but fill_size=0 — "
+                "inferring full fill  shares={:.2f}  position_id={}",
+                shares_needed, pos.position_id,
+            )
+            fill_size = shares_needed
+
+        if not is_filled_status:
             logger.warning(
                 "BracketExecutor: rescue FOK not filled — will retry  "
                 "asset={}  status={}  target={:.4f}  position_id={}",
@@ -3872,7 +4151,13 @@ class BracketExecutor:
     # ── Phase 2 — trigger evaluation ─────────────────────────────────────
 
     async def _check_phase2(
-        self, pos: BracketPosition, yes_ask: float, no_ask: float
+        self,
+        pos: BracketPosition,
+        yes_ask: float,
+        no_ask: float,
+        *,
+        yes_bid: float = 0.0,
+        no_bid: float = 0.0,
     ) -> None:
         """
         Evaluate Phase 2 entry conditions every poll cycle.
@@ -4070,16 +4355,47 @@ class BracketExecutor:
                         "ts": time.time(),
                         "ts_iso": datetime.utcnow().isoformat() + "+00:00",
                     })
-                    await self._place_phase2(pos, y_price, profitable_y_ceiling)
+                    _momentum_bid_btc = yes_bid if pos.momentum_side == "YES" else no_bid
+                    _sold_btc = await self._attempt_sell_exit(
+                        pos, _momentum_bid_btc, y_price, trigger_type="BTC_EARLY"
+                    )
+                    if not _sold_btc:
+                        await self._place_phase2(pos, y_price, profitable_y_ceiling)
                     return  # don't fall through to normal peak-reversal check
 
             # ── Normal Polymarket-based peak-reversal check ───────────────
+            #
+            # NOTE (potential improvement — left inactive, bot works fine without it):
+            # Phase 2 currently fires the FOK as soon as the peak-reversal condition
+            # is met, even when the actual opposite ask is far from the target price
+            # (e.g. YES ask = 0.72, Phase 2 target = 0.39 → 33¢ gap → always fails).
+            # A future improvement would be to gate the FOK attempt on ask proximity:
+            #
+            #   p2_ask_gate_enabled = getattr(self._cfg, "phase2_ask_gate_enabled", False)
+            #   ask_is_near_target   = (momentum_ask_now <= y_price + 0.02)
+            #   if p2_ask_gate_enabled and not ask_is_near_target:
+            #       pass  # skip — ask too far from target, FOK will fail
+            #
+            # To activate: add `phase2_ask_gate_enabled: true` to config.yaml under
+            # the polymarket_btc_5m profile.  Leave false (default) to keep current
+            # behaviour which was working fine and may still catch fast-drop entries.
             if (
                 pos.peak_momentum_price > 0
                 and fell_from_peak >= peak_reversal_cents
-                and net_margin >= min_locked_profit
+                and (net_margin >= min_locked_profit or pos.safe_opposite_price > 0)
+                # ↑ FIX: allow Phase 2 if safe_y was ever armed (pos.safe_opposite_price > 0),
+                # even when current net_margin is negative due to a fast price gap.
+                # Root cause of missed +$3 win: YES ran 0.58→0.74 (+16c), market gapped
+                # back to 0.52 in one 0.5s poll — Phase 2 never saw YES at 0.71 (the
+                # profitable reversal). At YES=0.52 net_margin was negative → blocked.
+                # If safe_y was armed, the trade WAS profitable at some earlier point;
+                # allow Phase 2 to fire and exit gracefully instead of rescue taking over.
                 and not pos.p2_resting_order_id      # only fire once
                 and pos.p2_last_attempt_ts <= 0      # not already attempted
+                and (                                # ask-proximity gate (disable via config)
+                    not bool(getattr(self._cfg, "phase2_ask_gate_enabled", False))
+                    or momentum_ask_now <= y_price + 0.02
+                )
             ):
                 logger.info(
                     "BracketExecutor: 🔄 Phase 2 peak reversal!  asset={}  "
@@ -4100,7 +4416,12 @@ class BracketExecutor:
                     "was_tightened": pos.phase2_tightened,
                     "net_margin": round(net_margin, 4),
                 })
-                await self._place_phase2(pos, y_price, profitable_y_ceiling)
+                _momentum_bid_pm = yes_bid if pos.momentum_side == "YES" else no_bid
+                _sold_pm = await self._attempt_sell_exit(
+                    pos, _momentum_bid_pm, y_price, trigger_type="PEAK_REVERSAL"
+                )
+                if not _sold_pm:
+                    await self._place_phase2(pos, y_price, profitable_y_ceiling)
             return  # skip resting-limit / FOK-reclaim paths entirely
 
         # Require continuation below the remembered safe level before we count
@@ -4183,7 +4504,175 @@ class BracketExecutor:
             pos.asset, safe_price, pos.min_opposite_price, y_price,
             x_cost, net_margin, pos.position_id,
         )
-        await self._place_phase2(pos, y_price, profitable_y_ceiling)
+        _momentum_bid_reclaim = yes_bid if pos.momentum_side == "YES" else no_bid
+        _sold_reclaim = await self._attempt_sell_exit(
+            pos, _momentum_bid_reclaim, y_price, trigger_type="RECLAIM"
+        )
+        if not _sold_reclaim:
+            await self._place_phase2(pos, y_price, profitable_y_ceiling)
+
+    async def _attempt_sell_exit(
+        self,
+        pos: BracketPosition,
+        momentum_bid: float,
+        opposite_ask: float,
+        trigger_type: str,
+    ) -> bool:
+        """
+        Try to sell the momentum-side tokens as the primary Phase 2 exit.
+
+        Sell-YES is attempted first because:
+          • It is immediate (cash realised now, no settlement wait)
+          • Avoids counterparty/settlement risk
+          • On fast V-reversals, YES bid is still near the peak price —
+            selling before NO reprices often captures more profit
+
+        Math note: sell vs buy comparison:
+          sell_profit = YES_bid - entry            (immediate)
+          buy_profit  = 1 - entry - NO_ask         (at settlement)
+          Sell wins when YES_bid + NO_ask > 1.0    (true with any spread > 0)
+
+        Falls back to buy-NO (_place_phase2) if:
+          • tokens not yet settled (p1_sell_ready = False, <120s after fill)
+          • momentum_bid is zero / no book depth → FAK returns unfilled
+          • partial fill → remaining shares passed to _place_phase2
+
+        Returns True  if the full position was exited via sell (caller should return).
+        Returns False if sell was skipped / partially filled — caller should call
+                      _place_phase2 for any remaining shares.
+        """
+        now_ts = time.time()
+        entry  = pos.p1_fill_price or pos.p1_price
+
+        # Only available when tokens have settled on-chain (~120s after fill).
+        # The API rejects sell orders during the settlement window.
+        if not pos.p1_sell_ready:
+            logger.debug(
+                "BracketExecutor: sell exit skipped — tokens not yet settled  "
+                "asset={}  trigger={}  position_id={}",
+                pos.asset, trigger_type, pos.position_id,
+            )
+            return False
+
+        if momentum_bid <= 0 or not pos.p1_token_id:
+            return False
+
+        _sell_profit = round(momentum_bid - entry, 4)
+        _buy_profit  = round(1.0 - entry - opposite_ask, 4)
+        shares_needed = pos.p1_shares - float(pos.p2_partial_filled_shares or 0.0)
+
+        self._audit({
+            "type": "PHASE2_SELL_CHECK",
+            "position_id": pos.position_id,
+            "asset": pos.asset,
+            "trigger": trigger_type,
+            "entry": round(entry, 4),
+            "momentum_bid": round(momentum_bid, 4),
+            "opposite_ask": round(opposite_ask, 4),
+            "sell_profit_per_share": _sell_profit,
+            "buy_profit_per_share": _buy_profit,
+            "p1_sell_ready": pos.p1_sell_ready,
+            "ts": now_ts,
+            "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+        })
+        logger.info(
+            "BracketExecutor: 🔀 Phase 2 smart exit  asset={}  trigger={}  "
+            "sell_profit={:.4f}  buy_profit={:.4f}  bid={:.4f}  opp_ask={:.4f}  position_id={}",
+            pos.asset, trigger_type, _sell_profit, _buy_profit,
+            momentum_bid, opposite_ask, pos.position_id,
+        )
+
+        # Attempt FAK sell at current momentum bid.
+        # FOLLOW_TAKER fills at the best available bid immediately.
+        # Zero fill = no book depth at this price → fall back to buy-NO.
+        _sell_price = round(momentum_bid, 2)
+        try:
+            _sell_result = await self._client.place_sell_order(
+                token_id=pos.p1_token_id,
+                price=_sell_price,
+                size=shares_needed,
+                entry_style="FOLLOW_TAKER",
+            )
+        except Exception as _exc:
+            logger.warning(
+                "BracketExecutor: Phase 2 sell order failed — falling back to buy-NO  "
+                "asset={}  sell_price={:.4f}  error={}  position_id={}",
+                pos.asset, _sell_price, _exc, pos.position_id,
+            )
+            return False
+
+        _sell_status    = str(_sell_result.get("status") or "").upper() if _sell_result else ""
+        _sell_fill_px   = float(
+            (_sell_result or {}).get("average_fill_price")
+            or (_sell_result or {}).get("price")
+            or _sell_price
+        )
+        _sell_fill_size = float(
+            (_sell_result or {}).get("filled_size")
+            or (_sell_result or {}).get("size")
+            or 0.0
+        )
+        _sell_filled = (
+            _sell_result is not None
+            and _sell_fill_size > 0
+            and ("MATCHED" in _sell_status or "FILLED" in _sell_status)
+        )
+
+        if not _sell_filled:
+            logger.info(
+                "BracketExecutor: Phase 2 sell zero fill — falling back to buy-NO  "
+                "asset={}  status={}  sell_price={:.4f}  position_id={}",
+                pos.asset, _sell_status, _sell_price, pos.position_id,
+            )
+            return False
+
+        # Compute realized PnL
+        _entry_cost    = entry * (1.0 + taker_fee(entry, category="crypto price"))
+        _exit_proceeds = _sell_fill_px * (1.0 - taker_fee(_sell_fill_px, category="crypto price"))
+        _sell_pnl      = round((_exit_proceeds - _entry_cost) * _sell_fill_size, 4)
+        _remaining     = round(max(0.0, shares_needed - _sell_fill_size), 6)
+
+        pos.actual_pnl_usd          += _sell_pnl
+        pos.hard_exit_filled_shares  = round((pos.hard_exit_filled_shares or 0.0) + _sell_fill_size, 6)
+        pos.hard_exit_fill_price     = _sell_fill_px
+        pos.hard_exit_reason         = f"PHASE2_SELL_{trigger_type}"
+
+        self._audit({
+            "type": "PHASE2_SELL_FILLED",
+            "position_id": pos.position_id,
+            "asset": pos.asset,
+            "trigger": trigger_type,
+            "entry": round(entry, 4),
+            "sell_fill_price": round(_sell_fill_px, 4),
+            "sell_fill_size": round(_sell_fill_size, 4),
+            "pnl": _sell_pnl,
+            "remaining_shares": round(_remaining, 4),
+            "sell_vs_buy_profit_diff": round(_sell_profit - _buy_profit, 4),
+            "execution_mode": self.execution_mode,
+            "ts": now_ts,
+            "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+        })
+
+        if _remaining <= 0.5:
+            # Full exit via sell — done
+            pos.p1_shares = 0.0
+            pos.phase     = BracketPhase.HARD_EXITED
+            logger.info(
+                "BracketExecutor: ✅ Phase 2 SELL exit complete  asset={}  trigger={}  "
+                "sold@{:.4f}  size={:.2f}  pnl=${:.4f}  position_id={}",
+                pos.asset, trigger_type, _sell_fill_px, _sell_fill_size, _sell_pnl, pos.position_id,
+            )
+            return True
+        else:
+            # Partial sell — reduce shares and fall through to buy-NO for rest
+            pos.p1_shares = _remaining
+            logger.info(
+                "BracketExecutor: ⚡ Phase 2 sell partial {:.2f}/{:.2f}  "
+                "pnl=${:.4f} locked  buying NO for {:.2f} remaining  asset={}  position_id={}",
+                _sell_fill_size, _sell_fill_size + _remaining,
+                _sell_pnl, _remaining, pos.asset, pos.position_id,
+            )
+            return False  # caller continues to buy-NO for remaining
 
     async def _place_phase2(
         self, pos: BracketPosition, y_price: float, fok_ceiling: float
@@ -4209,7 +4698,10 @@ class BracketExecutor:
         breach_to_submit_ms = round((p2_fok_submit_ts - pos.p2_breach_ts) * 1000, 1) if pos.p2_breach_ts > 0 else None
 
         entry_style = self._cfg.phase2_entry_style
-        shares = pos.p1_shares   # symmetric sizing matches both legs
+        # FAK partial-fill support: if a previous attempt partially filled,
+        # only buy the REMAINING shares so we don't overshoot p1_shares.
+        _already_partial = float(pos.p2_partial_filled_shares or 0.0)
+        shares = pos.p1_shares - _already_partial   # remaining shares needed
 
         # Polymarket enforces a $1 minimum notional per order.
         # Phase 2 buys the opposite side at a low price (e.g. 0.31) — with
@@ -4303,7 +4795,13 @@ class BracketExecutor:
                     continue
                 # Non-FOK error, or last attempt — revert for 15s cooldown retry.
                 pos.phase = BracketPhase.PHASE1_FILLED
-                logger.error("BracketExecutor: Phase 2 FAILED — {} (retry in {}s)",
+                # Phase 2 failed — position is now fully naked/unhedged.
+                # Force rescue ceiling bypass so the next rescue tick buys the opposite
+                # immediately at market regardless of ask price.  Without this, the rescue
+                # ceiling blocks the hedge while the position bleeds to near-zero.
+                pos.rescue_deep_cross = True
+                logger.error("BracketExecutor: Phase 2 FAILED — {} (retry in {}s) — "
+                             "rescue_deep_cross armed to bypass ceiling",
                              exc, self._P2_RETRY_COOLDOWN)
                 self._audit({
                     "type": "PHASE2_ORDER_FAILED",
@@ -4327,19 +4825,26 @@ class BracketExecutor:
                     order_id=pos.p2_order_id,
                     expected_size=shares,
                     fallback_price=entry_price,
+                    allow_partial=True,   # FAK: accept partial fills, retry for rest
                 )
-                if not filled:
+                # How many shares actually filled this attempt
+                actual_filled = self._reported_filled_size(fill_payload, shares)
+
+                if not filled or actual_filled < 1e-6:
+                    # Zero fill — try next attempt price, then give up
                     if not is_retry and len(attempt_prices) > 1:
                         logger.info(
-                            "BracketExecutor: Phase 2 FOK not filled at {:.4f} — "
+                            "BracketExecutor: Phase 2 FAK zero fill at {:.4f} — "
                             "retrying at {:.4f}",
                             entry_price, attempt_prices[1],
                         )
                         continue
                     pos.phase = BracketPhase.PHASE1_FILLED
+                    # Same as FOK-fail path: position is naked, arm ceiling bypass.
+                    pos.rescue_deep_cross = True
                     logger.warning(
                         "BracketExecutor: Phase 2 not filled after submission  "
-                        "asset={} status={} position_id={}",
+                        "asset={} status={} position_id={} — rescue_deep_cross armed",
                         pos.asset,
                         self._normalized_status(fill_payload),
                         pos.position_id,
@@ -4353,8 +4858,57 @@ class BracketExecutor:
                         "fill_payload": fill_payload,
                     })
                     return
+
+                if actual_filled < shares * 0.999:
+                    # Partial FAK fill — accumulate and retry on next tick
+                    _prev_partial = float(pos.p2_partial_filled_shares or 0.0)
+                    _prev_price   = float(pos.p2_partial_fill_price or 0.0)
+                    _total_filled = _prev_partial + actual_filled
+                    # Weighted average price across all partial fills
+                    if _prev_partial > 0 and _prev_price > 0:
+                        _wavg = round(
+                            (_prev_partial * _prev_price + actual_filled * fill_price) / _total_filled, 4
+                        )
+                    else:
+                        _wavg = fill_price
+                    pos.p2_partial_filled_shares = round(_total_filled, 6)
+                    pos.p2_partial_fill_price    = _wavg
+                    pos.p2_price                 = entry_price   # record attempt price
+                    pos.p2_last_attempt_ts       = 0.0           # reset → retry fires on next tick
+                    pos.phase                    = BracketPhase.PHASE1_FILLED
+                    logger.info(
+                        "BracketExecutor: Phase 2 FAK partial fill  "
+                        "asset={}  filled={:.1f}/{:.1f}  total_partial={:.1f}  "
+                        "fill_price={:.4f}  wavg={:.4f}  position_id={}",
+                        pos.asset, actual_filled, shares, _total_filled,
+                        fill_price, _wavg, pos.position_id,
+                    )
+                    self._audit({
+                        "type": "PHASE2_PARTIAL_FILLED",
+                        "position_id": pos.position_id,
+                        "asset": pos.asset,
+                        "filled_shares": round(actual_filled, 4),
+                        "total_partial_shares": round(_total_filled, 4),
+                        "target_shares": pos.p1_shares,
+                        "fill_price": fill_price,
+                        "wavg_price": _wavg,
+                        "ts": time.time(),
+                        "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+                    })
+                    return
+
+                # Full fill (or close enough — within 0.1% tolerance)
+                # If we had partial fills before, weight the average price
+                _prev_partial = float(pos.p2_partial_filled_shares or 0.0)
+                _prev_price   = float(pos.p2_partial_fill_price or 0.0)
+                if _prev_partial > 0 and _prev_price > 0:
+                    _total = _prev_partial + actual_filled
+                    fill_price = round(
+                        (_prev_partial * _prev_price + actual_filled * fill_price) / _total, 4
+                    )
                 pos.p2_fill_price = fill_price
-                pos.p2_actual_filled_shares = pos.p2_shares   # FOK fills fully or not at all
+                pos.p2_partial_filled_shares = 0.0   # clear — full fill recorded on p2_fill_price
+                pos.p2_actual_filled_shares  = pos.p1_shares
                 pos.phase = BracketPhase.BRACKET_COMPLETE
             else:
                 # PASSIVE_LIMIT: order placed, will be confirmed later via poll
@@ -5020,6 +5574,8 @@ class BracketExecutor:
             "p2_armed":          pos.safe_opposite_price > 0,
             "p2_breached":       pos.dipped_below_safe_price,
             "p2_resting_posted": pos.p2_resting_posted,
+            # ── Peak momentum price (how far did price move in our favour) ──
+            "peak_momentum_price": round(pos.peak_momentum_price, 4),
             # ── Confidence and bet result ───────────────────────────────
             "confidence_score": pos.confidence_score,
             "original_bet_correct": (

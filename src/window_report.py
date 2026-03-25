@@ -114,6 +114,10 @@ class WindowSummary:
     # Did the original directional call (momentum_side) match the final outcome?
     # None = outcome unknown or no bet, True/False = correct/wrong
     original_bet_correct: Optional[bool] = None
+    # Peak momentum price — highest price reached by the momentum side
+    # (e.g. YES) between Phase 1 fill and bracket close.  Shows how far
+    # the market moved in our favour before reversing and Phase 2 closing.
+    peak_momentum_price: float = 0.0
     # Rescue timing chain timestamps (0.0 = not applicable)
     p1_filled_at: float = 0.0
     rescue_threshold_hit_at: float = 0.0
@@ -363,6 +367,7 @@ class WindowReportWriter:
         # New fields: confidence score, bet result, rescue timing
         _exec_confidence: int = 0
         _exec_original_correct: Optional[bool] = None
+        _exec_peak_momentum: float = 0.0
         _exec_p1_filled_at: float = 0.0
         _exec_rescue_threshold_hit: float = 0.0
         _exec_rescue_triggered: float = 0.0
@@ -431,6 +436,8 @@ class WindowReportWriter:
             # Confidence score and bet result from execution summary
             _exec_confidence = int(execution_summary.get("confidence_score") or 0)
             _exec_original_correct = execution_summary.get("original_bet_correct")  # None/True/False
+            # Peak momentum price
+            _exec_peak_momentum = float(execution_summary.get("peak_momentum_price") or 0.0)
             # Rescue timing chain
             _exec_p1_filled_at         = float(execution_summary.get("p1_filled_at") or 0.0)
             _exec_rescue_threshold_hit = float(execution_summary.get("rescue_threshold_hit_at") or 0.0)
@@ -489,6 +496,7 @@ class WindowReportWriter:
             outcome_source=outcome_source,
             confidence_score=_exec_confidence,
             original_bet_correct=_exec_original_correct,
+            peak_momentum_price=_exec_peak_momentum,
             p1_filled_at=_exec_p1_filled_at,
             rescue_threshold_hit_at=_exec_rescue_threshold_hit,
             rescue_triggered_at=_exec_rescue_triggered,
@@ -971,6 +979,24 @@ def _format_window(w: WindowSummary) -> list[str]:
                 )
             if execution_refs:
                 lines.append(f"- **Execution refs:** {' '.join(execution_refs)}")
+    # --- Peak momentum price (how far price moved in our favour) ---
+    if w.signal_fired and w.peak_momentum_price > 0 and w.execution_p1_fill_price > 0:
+        _entry   = w.execution_p1_fill_price
+        _peak    = w.peak_momentum_price
+        _move_c  = round((_peak - _entry) * 100, 1)
+        _side    = w.signal_side or "momentum"
+        if _move_c > 0:
+            lines.append(
+                f"- **Peak {_side} price:** {_peak:.3f}  "
+                f"(+{_move_c}c above entry — max favourable move before reversal)"
+            )
+        elif _move_c < 0:
+            # Never moved in our favour at all
+            lines.append(
+                f"- **Peak {_side} price:** {_peak:.3f}  "
+                f"({_move_c}c — market moved against us from the start)"
+            )
+
     # --- Original bet result (directional call vs outcome) ---
     if w.signal_fired and w.original_bet_correct is not None:
         if w.original_bet_correct:
