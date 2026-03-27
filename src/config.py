@@ -520,6 +520,8 @@ class CryptoDirectionConfig(BaseModel):
     phase2_resting_limit_enabled: bool = False
     phase2_peak_reversal_mode: bool = False   # OG design: buy opposite only on confirmed reversal from peak
     phase2_peak_reversal_cents: float = 0.03  # buy when momentum falls this many cents from its peak (e.g. YES 0.72→0.69)
+    phase2_virtual_arm_from_peak_enabled: bool = False
+    phase2_virtual_arm_buffer_cents: float = 0.02
     phase2_max_entry_price: float = 0.0  # if >0, skip Phase 2 for entries at or above this price (scalp mode)
     # Entry filter — refuse Phase 1 when Phase 2 is historically unlikely to arm.
     # Based on signal data: lag model arms 17% vs continuation 45%; large gaps

@@ -497,6 +497,13 @@ crypto_direction_profiles:
                                            # Lets winning trades run to 0.80-0.99 instead of locking at 0.63.
     phase2_peak_reversal_cents: 0.03       # Buy NO when YES falls 3c from its peak (e.g. YES peaked at 0.72 → buy when falls to 0.69)
                                            # Small enough to catch early reversals, large enough to ignore sub-second noise.
+    phase2_virtual_arm_from_peak_enabled: true
+                                           # New OG core fix: if the trade clearly ran deep into profit but the bot missed the
+                                           # exact opposite-book snapshot, arm/tighten Phase 2 from the observed momentum peak.
+                                           # Prevents “NO ran to 0.90 but safe_y never happened” failures.
+    phase2_virtual_arm_buffer_cents: 0.02
+                                           # Require the peak to clear the implied safe/ideal level by 2c before virtual arming.
+                                           # Keeps the feature focused on obvious strong runners, not noise.
     phase2_min_locked_profit_per_share: 0.03  # 3c/share breathing room — arms later on more committed peaks
                                            # Raised from 0.01: gives winners more room to develop before bracketing.
                                            # At $0.55 entry: Phase2 arms when YES ≥ ~$0.62 (vs ~$0.58 at 0.01).

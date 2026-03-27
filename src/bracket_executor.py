@@ -5187,6 +5187,19 @@ class BracketExecutor:
             min_net_margin=min_locked_profit,
             category="crypto price",
         )
+        virtual_arm_enabled = bool(
+            getattr(self._cfg, "phase2_virtual_arm_from_peak_enabled", False)
+        )
+        virtual_arm_buffer = max(
+            float(getattr(self._cfg, "phase2_virtual_arm_buffer_cents", 0.0) or 0.0),
+            0.0,
+        )
+        virtual_safe_trigger_momentum = 0.0
+        if profitable_y_ceiling > 0:
+            virtual_safe_trigger_momentum = max(
+                0.0,
+                1.0 - profitable_y_ceiling + virtual_arm_buffer,
+            )
 
         # Arm from the dynamic profitable ceiling implied by the actual Phase 1
         # fill. If the move later reaches the preferred target zone, tighten the
@@ -5212,6 +5225,34 @@ class BracketExecutor:
                     "profit_ceiling": round(profitable_y_ceiling, 6),
                     "net_margin": round(net_margin, 6),
                 })
+            elif (
+                virtual_arm_enabled
+                and profitable_y_ceiling > 0
+                and pos.peak_momentum_price > 0
+                and pos.peak_momentum_price >= virtual_safe_trigger_momentum
+            ):
+                pos.safe_opposite_price = round(profitable_y_ceiling, 6)
+                logger.info(
+                    "BracketExecutor: Phase 2 virtually armed from momentum peak  asset={}  "
+                    "safe_y={:.4f}  peak_momentum={:.4f}  virtual_trigger={:.4f}  "
+                    "profit_ceiling={:.4f}  x_cost={:.4f}  position_id={}",
+                    pos.asset,
+                    pos.safe_opposite_price,
+                    pos.peak_momentum_price,
+                    virtual_safe_trigger_momentum,
+                    profitable_y_ceiling,
+                    x_cost,
+                    pos.position_id,
+                )
+                self._audit({
+                    "type": "PHASE2_SAFE_ARMED_VIRTUAL",
+                    "position_id": pos.position_id,
+                    "asset": pos.asset,
+                    "safe_opposite_price": pos.safe_opposite_price,
+                    "profit_ceiling": round(profitable_y_ceiling, 6),
+                    "peak_momentum_price": round(pos.peak_momentum_price, 6),
+                    "virtual_trigger_momentum": round(virtual_safe_trigger_momentum, 6),
+                })
             return
 
         reversal = self._cfg.phase2_reversal_threshold
@@ -5236,6 +5277,12 @@ class BracketExecutor:
         else:
             # Legacy fallback: use the fixed target_y_price from config
             ideal_y = float(self._cfg.target_y_price)
+        virtual_ideal_trigger_momentum = 0.0
+        if ideal_y > 0:
+            virtual_ideal_trigger_momentum = max(
+                0.0,
+                1.0 - ideal_y + virtual_arm_buffer,
+            )
 
         # Tighten the Phase 2 anchor from y1 (safe_y) down to y2 (ideal_y) if
         # momentum has carried the opposite price all the way to the ideal level.
@@ -5275,6 +5322,42 @@ class BracketExecutor:
                 "ideal_y_target": round(ideal_y, 6),
                 "profit_ceiling": round(profitable_y_ceiling, 6),
                 "net_margin": round(net_margin, 6),
+            })
+        elif (
+            not pos.phase2_tightened
+            and ideal_y > 0
+            and ideal_y < safe_price
+            and virtual_arm_enabled
+            and pos.peak_momentum_price > 0
+            and pos.peak_momentum_price >= virtual_ideal_trigger_momentum
+        ):
+            y1_price = safe_price
+            pos.safe_opposite_price = round(ideal_y, 6)
+            safe_price = pos.safe_opposite_price
+            pos.phase2_tightened = True
+            pos.dipped_below_safe_price = True
+            logger.info(
+                "BracketExecutor: Phase 2 virtually tightened to ideal y2 from momentum peak  asset={}  "
+                "y1={:.4f}  y2={:.4f}  peak_momentum={:.4f}  virtual_trigger={:.4f}  "
+                "ideal_y_target={:.4f}  position_id={}",
+                pos.asset,
+                y1_price,
+                safe_price,
+                pos.peak_momentum_price,
+                virtual_ideal_trigger_momentum,
+                ideal_y,
+                pos.position_id,
+            )
+            self._audit({
+                "type": "PHASE2_SAFE_TIGHTENED_VIRTUAL",
+                "position_id": pos.position_id,
+                "asset": pos.asset,
+                "y1_safe_price": round(y1_price, 6),
+                "y2_ideal_price": round(safe_price, 6),
+                "safe_opposite_price": safe_price,
+                "ideal_y_target": round(ideal_y, 6),
+                "peak_momentum_price": round(pos.peak_momentum_price, 6),
+                "virtual_trigger_momentum": round(virtual_ideal_trigger_momentum, 6),
             })
 
         # ── OG peak-reversal mode (user design) ──────────────────────────────

@@ -1686,6 +1686,64 @@ def test_phase2_tightens_safe_anchor_when_better_target_is_reached(tmp_path) -> 
     assert pos.safe_opposite_price == pytest.approx(0.34)
 
 
+def test_phase2_virtual_safe_arms_from_peak_when_snapshot_missed(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=10.0,
+        min_bracket_shares=1.0,
+        phase1_max_chase_cents=0.0,
+        phase2_min_locked_profit_per_share=0.0,
+        phase2_virtual_arm_from_peak_enabled=True,
+        phase2_virtual_arm_buffer_cents=0.02,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.58
+    pos.peak_momentum_price = 0.62
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.62, no_ask=0.50))
+
+    expected = max_profitable_opposite_price(0.58, min_net_margin=0.0, category="crypto price")
+    assert pos.safe_opposite_price == pytest.approx(expected, abs=1e-4)
+    assert pos.phase2_tightened is False
+    assert client.buy_calls == []
+
+
+def test_phase2_virtual_ideal_tightens_from_peak_when_snapshot_missed(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=10.0,
+        min_bracket_shares=1.0,
+        phase1_max_chase_cents=0.0,
+        phase2_min_locked_profit_per_share=0.0,
+        phase2_virtual_arm_from_peak_enabled=True,
+        phase2_virtual_arm_buffer_cents=0.02,
+        target_y_price=0.34,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.58
+    pos.peak_momentum_price = 0.70
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.70, no_ask=0.50))
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.68, no_ask=0.49))
+
+    assert pos.safe_opposite_price == pytest.approx(0.34, abs=1e-4)
+    assert pos.phase2_tightened is True
+    assert pos.dipped_below_safe_price is True
+    assert client.buy_calls == []
+
+
 def test_safe_arm_catastrophic_stop_still_fires_for_lag_entries(tmp_path, monkeypatch) -> None:
     client = _DummyClient()
     client.next_sell_result = {
