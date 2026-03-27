@@ -3347,6 +3347,75 @@ def test_phase2_failure_keeps_rescue_ceiling_for_proven_runner(tmp_path) -> None
     assert pos.rescue_deep_cross is False
 
 
+def test_phase2_budget_blocks_negative_floor_attempt(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=10.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        bracket_budget_enabled=True,
+        phase2_budget_min_floor_per_share=0.03,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    asyncio.run(executor._place_phase2(pos, y_price=0.50, fok_ceiling=0.50))
+
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert pos.p2_order_id == ""
+    assert client.buy_calls == []
+
+
+def test_rescue_budget_blocks_ugly_pre_sell_buy(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        rescue_trigger_drop_cents=0.20,
+        rescue_max_no_price=0.35,
+        rescue_emergency_pre_sell_cap=0.65,
+        bracket_budget_enabled=True,
+        rescue_emergency_budget_min_floor_per_share=-0.10,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+    pos.rescue_triggered = True
+    pos.rescue_threshold_hit_at = 1_000.0
+    pos.rescue_triggered_at = 1_001.0
+
+    asyncio.run(executor._check_rescue_bracket(
+        pos,
+        yes_ask=0.33,
+        no_ask=0.65,
+        yes_bid=0.32,
+        no_bid=0.64,
+    ))
+
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert client.sell_calls == []
+    assert len(client.buy_calls) == 1
+
+
 # ---------------------------------------------------------------------------
 # _cancel_resting_p2_and_reconcile — cancel-time partial fill reconciliation
 # ---------------------------------------------------------------------------

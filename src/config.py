@@ -640,6 +640,15 @@ class CryptoDirectionConfig(BaseModel):
     # excursion), do not allow the wide pre-sell rescue caps to fight it. Proven
     # runners should use the strict rescue ceiling unless this flag is disabled.
     proven_runner_rescue_strict_cap_only: bool = False
+    # Bracket budget gate: when about to fill the opposite leg, compute the
+    # projected bracket floor per share and require it to clear the configured
+    # budget for the current mode. This turns bracket fills into an explicit
+    # equation check instead of "trigger fired, therefore buy now".
+    bracket_budget_enabled: bool = False
+    phase2_budget_min_floor_per_share: float = 0.0
+    rescue_budget_min_floor_per_share: float = -1.0
+    rescue_emergency_budget_min_floor_per_share: float = -1.0
+    rescue_catastrophe_budget_min_floor_per_share: float = -1.0
     # ── Post-bracket optimizer (feature-flagged) ───────────────────────────
     # This math-bot layer only runs after BRACKET_COMPLETE. It should never
     # interfere with live momentum / rescue flow before the bracket is locked.

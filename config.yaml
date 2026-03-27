@@ -461,6 +461,15 @@ crypto_direction_profiles:
                                            # Once safe_y armed / proven runner status exists, collapse rescue back to the
                                            # strict cap. This stops the pre-sell 65c emergency rescue from fighting trades
                                            # that already proved themselves and later still resolve correctly.
+    bracket_budget_enabled: true          # Opposite-leg fills must now clear an explicit floor budget.
+    phase2_budget_min_floor_per_share: 0.03
+                                          # Harvest brackets should lock at least +3c/share after fees.
+    rescue_budget_min_floor_per_share: -0.08
+                                          # Normal rescue should not lock more than ~8c/share loss.
+    rescue_emergency_budget_min_floor_per_share: -0.22
+                                          # Pre-sell emergency rescue can be uglier, but still bounded.
+    rescue_catastrophe_budget_min_floor_per_share: -0.28
+                                          # Last-ditch catastrophe rescue can spend more, but not blindly.
     post_bracket_optimizer_enabled: false  # Feature-flagged math-bot layer. Only runs after BRACKET_COMPLETE.
     post_bracket_optimizer_log_only: false # Observation mode for tuning. When true, logs candidates but never trades.
     post_bracket_harvest_enabled: false    # Late loser harvester. Keep off until tuned on real logs.

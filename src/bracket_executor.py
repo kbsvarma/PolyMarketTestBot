@@ -472,6 +472,39 @@ class BracketExecutor:
 
         return self._rescue_in_post_unlock_grace(pos, now_ts)
 
+    def _bracket_budget_enabled(self) -> bool:
+        return bool(getattr(self._cfg, "bracket_budget_enabled", False))
+
+    def _projected_bracket_floor_per_share(self, p1_price: float, p2_price: float) -> float:
+        if p1_price <= 0 or p2_price <= 0:
+            return float("-inf")
+        return round(
+            1.0
+            - p1_price * (1.0 + taker_fee(p1_price, category="crypto price"))
+            - p2_price * (1.0 + taker_fee(p2_price, category="crypto price")),
+            6,
+        )
+
+    def _rescue_budget_floor_per_share(
+        self,
+        *,
+        emergency_mode: bool,
+        catastrophe_mode: bool,
+    ) -> float:
+        if catastrophe_mode:
+            return float(
+                getattr(self._cfg, "rescue_catastrophe_budget_min_floor_per_share", -1.0)
+                or -1.0
+            )
+        if emergency_mode:
+            return float(
+                getattr(self._cfg, "rescue_emergency_budget_min_floor_per_share", -1.0)
+                or -1.0
+            )
+        return float(
+            getattr(self._cfg, "rescue_budget_min_floor_per_share", -1.0) or -1.0
+        )
+
     @staticmethod
     def _prune_attempt_timestamps(buf: deque, now_ts: float, window_seconds: float) -> None:
         while buf and (now_ts - float(buf[0])) > window_seconds:
@@ -3616,6 +3649,44 @@ class BracketExecutor:
         else:
             target_price = min(round(max_opp_price, 2), 0.99)
 
+        if self._bracket_budget_enabled():
+            rescue_budget_floor = self._rescue_budget_floor_per_share(
+                emergency_mode=(not pos.p1_sell_ready) or in_post_unlock_grace,
+                catastrophe_mode=catastrophe_active,
+            )
+            projected_floor = self._projected_bracket_floor_per_share(entry, target_price)
+            if projected_floor < rescue_budget_floor:
+                logger.warning(
+                    "BracketExecutor: rescue buy blocked by bracket budget  asset={}  "
+                    "entry={:.4f}  target={:.4f}  projected_floor={:.4f}  min_floor={:.4f}  "
+                    "catastrophe_active={}  in_grace={}  sell_ready={}  position_id={}",
+                    pos.asset,
+                    entry,
+                    target_price,
+                    projected_floor,
+                    rescue_budget_floor,
+                    catastrophe_active,
+                    in_post_unlock_grace,
+                    pos.p1_sell_ready,
+                    pos.position_id,
+                )
+                self._audit({
+                    "type": "RESCUE_BUDGET_BLOCKED",
+                    "position_id": pos.position_id,
+                    "asset": pos.asset,
+                    "entry_price": round(entry, 4),
+                    "target_price": round(target_price, 4),
+                    "projected_floor_per_share": projected_floor,
+                    "min_floor_per_share": rescue_budget_floor,
+                    "catastrophe_active": catastrophe_active,
+                    "in_post_unlock_grace": in_post_unlock_grace,
+                    "sell_ready": pos.p1_sell_ready,
+                    "execution_mode": self.execution_mode,
+                    "ts": now_ts,
+                    "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+                })
+                return
+
         logger.info(
             "BracketExecutor: 🛡 Rescue buying opposite  asset={}  "
             "entry={:.4f}  opposite_ask={:.4f}  target={:.4f}  "
@@ -5689,8 +5760,42 @@ class BracketExecutor:
             pos.phase = BracketPhase.PHASE1_FILLED   # un-pend so exits still work
             return
 
+        phase2_budget_min_floor = float(
+            getattr(self._cfg, "phase2_budget_min_floor_per_share", 0.0) or 0.0
+        )
+        phase2_budget_blocked = False
+
         for attempt_idx, entry_price in enumerate(attempt_prices):
             is_retry = attempt_idx > 0
+
+            if self._bracket_budget_enabled():
+                projected_floor = self._projected_bracket_floor_per_share(x_cost, entry_price)
+                if projected_floor < phase2_budget_min_floor:
+                    phase2_budget_blocked = True
+                    logger.warning(
+                        "BracketExecutor: phase2 blocked by bracket budget  asset={}  "
+                        "p1={:.4f}  p2={:.4f}  projected_floor={:.4f}  min_floor={:.4f}  "
+                        "position_id={}",
+                        pos.asset,
+                        x_cost,
+                        entry_price,
+                        projected_floor,
+                        phase2_budget_min_floor,
+                        pos.position_id,
+                    )
+                    self._audit({
+                        "type": "PHASE2_BUDGET_BLOCKED",
+                        "position_id": pos.position_id,
+                        "asset": pos.asset,
+                        "p1_fill_price": x_cost,
+                        "attempted_p2_price": entry_price,
+                        "projected_floor_per_share": projected_floor,
+                        "min_floor_per_share": phase2_budget_min_floor,
+                        "execution_mode": self.execution_mode,
+                        "ts": time.time(),
+                        "ts_iso": datetime.utcnow().isoformat() + "+00:00",
+                    })
+                    continue
 
             logger.info(
                 "BracketExecutor: placing Phase 2{}  asset={}  style={}  "
@@ -5875,6 +5980,17 @@ class BracketExecutor:
 
             # Order placed (and filled if FOLLOW_TAKER) — exit the retry loop.
             break
+
+        if pos.phase == BracketPhase.PHASE2_PENDING and not pos.p2_order_id:
+            pos.phase = BracketPhase.PHASE1_FILLED
+            if phase2_budget_blocked:
+                logger.info(
+                    "BracketExecutor: Phase 2 skipped — no attempt cleared bracket budget  "
+                    "asset={}  position_id={}",
+                    pos.asset,
+                    pos.position_id,
+                )
+            return
 
         x_cost = pos.p1_fill_price or pos.p1_price
         guaranteed = round(
