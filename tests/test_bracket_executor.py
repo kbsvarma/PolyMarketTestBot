@@ -3335,6 +3335,69 @@ def test_phase2_peak_reversal_holds_proven_runner_when_opposite_is_expensive(tmp
     assert client.sell_calls == []
 
 
+def test_tick_arms_phase2_before_never_armed_exit_stack(tmp_path, monkeypatch) -> None:
+    """
+    A proven runner that only qualifies via the virtual peak-arm path must arm
+    Phase 2 on the real position before the never-armed exits (runner lock /
+    crossback / hard exit) get a chance to fire.
+    """
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_enabled=True,
+        phase2_peak_reversal_mode=True,
+        phase2_peak_reversal_cents=0.03,
+        phase2_virtual_arm_from_peak_enabled=True,
+        phase2_virtual_arm_buffer_cents=0.02,
+        rescue_trigger_drop_cents=0.20,
+        runner_profit_lock_enabled=True,
+        runner_profit_lock_min_favorable_cents=0.08,
+        runner_profit_lock_giveback_cents=0.04,
+        hard_exit_stop_price=0.50,
+        hard_exit_min_hold_seconds=0.0,
+        safe_arm_suspend_stop=True,
+        safe_arm_catastrophic_stop_price=0.0,
+        crossback_stop_buffer=0.08,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+    client.sell_calls.clear()
+    client.next_sell_errors = ["no fill"] * 20
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
+    pos.p1_shares = 5.0
+    pos.window_close_ts = 2_000.0
+    pos.phase = BracketPhase.PHASE1_FILLED
+    pos.peak_momentum_price = 0.90
+    pos.safe_opposite_price = 0.0
+    pos.dipped_below_safe_price = False
+
+    # First tick: market has already reversed badly enough that hard exit would
+    # have fired under the old order, but the runner should virtually arm Phase 2
+    # before any never-armed exits are allowed to act.
+    asyncio.run(executor.tick("BTC", yes_ask=0.38, no_ask=0.87, yes_bid=0.13, no_bid=0.86))
+
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert pos.safe_opposite_price > 0.0
+    assert pos.hard_exit_reason == ""
+
+    entries = [json.loads(line) for line in (tmp_path / "bracket_trades.jsonl").read_text().splitlines() if line]
+    assert any(e.get("type") == "PHASE2_SAFE_ARMED_VIRTUAL" for e in entries)
+    assert not any(e.get("type") == "HARD_EXIT" and e.get("position_id") == pos.position_id for e in entries)
+
+
 def test_rescue_holds_proven_runner_when_opposite_is_expensive(tmp_path, monkeypatch) -> None:
     client = _DummyClient()
     cfg = CryptoDirectionConfig(

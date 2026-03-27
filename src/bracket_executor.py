@@ -2487,6 +2487,22 @@ class BracketExecutor:
                 if pos.phase != BracketPhase.PHASE1_FILLED:
                     continue  # rescue complete → BRACKET_COMPLETE
 
+                # Phase 2 (profit locking): safe_y / ideal_y — only when rescue NOT active.
+                # Once rescue fires, the downside is bracketed; Phase 2 is redundant.
+                _p2_max_entry = float(getattr(self._cfg, "phase2_max_entry_price", 0.0) or 0.0)
+                _p2_entry_ok  = _p2_max_entry <= 0 or (pos.p1_fill_price or pos.p1_price) < _p2_max_entry
+                if (
+                    not pos.rescue_triggered
+                    and pos.phase == BracketPhase.PHASE1_FILLED
+                    and self._cfg.phase2_enabled
+                    and _p2_entry_ok
+                    and not pos.hard_exit_reason
+                    and not pos.early_exit_partial_reason
+                ):
+                    await self._check_phase2(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
+                    if pos.phase != BracketPhase.PHASE1_FILLED:
+                        continue
+
                 if not pos.rescue_triggered:
                     # Layer 0.5: Runner profit-lock — Phase 2 never armed, but the
                     # trade already made a strong move in our favour and is now
@@ -2530,20 +2546,6 @@ class BracketExecutor:
                         # Layer 4b: Hard exit — last-resort stop (50c or final window).
                         # Suppressed while rescue is active — rescue buys NO instead of selling YES.
                         await self._check_hard_exit(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
-
-                # Phase 2 (profit locking): safe_y / ideal_y — only when rescue NOT active.
-                # Once rescue fires, the downside is bracketed; Phase 2 is redundant.
-                _p2_max_entry = float(getattr(self._cfg, "phase2_max_entry_price", 0.0) or 0.0)
-                _p2_entry_ok  = _p2_max_entry <= 0 or (pos.p1_fill_price or pos.p1_price) < _p2_max_entry
-                if (
-                    not pos.rescue_triggered
-                    and pos.phase == BracketPhase.PHASE1_FILLED
-                    and self._cfg.phase2_enabled
-                    and _p2_entry_ok
-                    and not pos.hard_exit_reason
-                    and not pos.early_exit_partial_reason
-                ):
-                    await self._check_phase2(pos, yes_ask, no_ask, yes_bid=yes_bid, no_bid=no_bid)
 
             elif pos.phase == BracketPhase.PHASE2_PENDING and pos.p2_resting_order_id:
                 # Resting Phase 2 order is live: poll fill status each tick.
