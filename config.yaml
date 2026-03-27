@@ -457,6 +457,10 @@ crypto_direction_profiles:
                                            # Start conservative and easy to revert/tune in config only.
     proven_runner_hard_exit_catastrophic_stop: 0.40
                                            # If a proven runner truly breaks below 40c, do not wait — exit immediately.
+    proven_runner_rescue_strict_cap_only: true
+                                           # Once safe_y armed / proven runner status exists, collapse rescue back to the
+                                           # strict cap. This stops the pre-sell 65c emergency rescue from fighting trades
+                                           # that already proved themselves and later still resolve correctly.
     post_bracket_optimizer_enabled: false  # Feature-flagged math-bot layer. Only runs after BRACKET_COMPLETE.
     post_bracket_optimizer_log_only: false # Observation mode for tuning. When true, logs candidates but never trades.
     post_bracket_harvest_enabled: false    # Late loser harvester. Keep off until tuned on real logs.

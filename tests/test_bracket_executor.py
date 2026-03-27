@@ -3621,6 +3621,47 @@ def test_rescue_emergency_buy_pre_sell_ready_uses_wider_cap(tmp_path) -> None:
     assert client.buy_calls[-1]["size"] == pytest.approx(5.0)
 
 
+def test_rescue_proven_runner_uses_strict_cap_even_before_sell_ready(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        rescue_trigger_drop_cents=0.20,
+        rescue_max_no_price=0.35,
+        rescue_emergency_pre_sell_cap=0.65,
+        proven_runner_rescue_strict_cap_only=True,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_sell_ready = False
+    pos.safe_opposite_price = 0.42
+    pos.peak_momentum_price = 0.62
+    pos.rescue_triggered = True
+    pos.rescue_threshold_hit_at = 1000.0
+    pos.rescue_triggered_at = 1001.0
+
+    asyncio.run(executor._check_rescue_bracket(
+        pos,
+        yes_ask=0.30,
+        no_ask=0.60,
+        yes_bid=0.29,
+        no_bid=0.59,
+    ))
+
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert len(client.buy_calls) == 1
+    assert client.sell_calls == []
+
+
 def test_rescue_grace_prefers_emergency_buy_over_dead_book_sell(tmp_path, monkeypatch) -> None:
     client = _DummyClient()
     client.next_buy_result = {

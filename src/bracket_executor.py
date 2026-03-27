@@ -2937,6 +2937,12 @@ class BracketExecutor:
         max_opp_price = strict_opp_price
         emergency_opp_price = self._rescue_emergency_cap()
         catastrophe_opp_price = self._rescue_catastrophe_cap()
+        if (
+            bool(getattr(self._cfg, "proven_runner_rescue_strict_cap_only", False))
+            and self._is_proven_runner(pos, entry)
+        ):
+            emergency_opp_price = strict_opp_price
+            catastrophe_opp_price = strict_opp_price
         rescue_cooldown = 2.0
         rescue_sell_retry_window_seconds = float(
             getattr(self._cfg, "rescue_sell_retry_window_seconds", 10.0) or 10.0

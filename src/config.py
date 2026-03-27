@@ -636,6 +636,10 @@ class CryptoDirectionConfig(BaseModel):
     proven_runner_hard_exit_enabled: bool = False
     proven_runner_hard_exit_confirm_seconds: float = 0.0
     proven_runner_hard_exit_catastrophic_stop: float = 0.0
+    # Once a trade has already proven itself (safe_y armed or strong favourable
+    # excursion), do not allow the wide pre-sell rescue caps to fight it. Proven
+    # runners should use the strict rescue ceiling unless this flag is disabled.
+    proven_runner_rescue_strict_cap_only: bool = False
     # ── Post-bracket optimizer (feature-flagged) ───────────────────────────
     # This math-bot layer only runs after BRACKET_COMPLETE. It should never
     # interfere with live momentum / rescue flow before the bracket is locked.
