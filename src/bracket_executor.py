@@ -213,6 +213,7 @@ class BracketPosition:
     rescue_sell_attempt_count: int = 0
     rescue_sell_hold_only: bool = False
     rescue_sell_attempt_timestamps: Any = field(default_factory=lambda: deque(maxlen=20))
+    proven_runner_hard_exit_breach_at: float = 0.0
     # True when the initial gap at rescue detection was >= rescue_deep_cross_ceiling_bypass_cents.
     # When set, the price ceiling check is bypassed entirely — we execute at whatever the
     # market offers rather than waiting indefinitely while unhedged.
@@ -3877,6 +3878,62 @@ class BracketExecutor:
                 pos.position_id,
             )
             return
+
+        proven_runner_hard_exit_enabled = bool(
+            getattr(self._cfg, "proven_runner_hard_exit_enabled", False)
+        )
+        proven_runner_confirm_seconds = float(
+            getattr(self._cfg, "proven_runner_hard_exit_confirm_seconds", 0.0) or 0.0
+        )
+        proven_runner_catastrophic_stop = float(
+            getattr(self._cfg, "proven_runner_hard_exit_catastrophic_stop", 0.0) or 0.0
+        )
+        if (
+            proven_runner_hard_exit_enabled
+            and not final_window_loss
+            and stop_hit
+            and self._is_proven_runner(pos, entry)
+        ):
+            proven_floor = self._proven_runner_floor(entry)
+            if mark <= proven_floor and proven_runner_confirm_seconds > 0:
+                catastrophic_runner_break = (
+                    proven_runner_catastrophic_stop > 0
+                    and mark <= proven_runner_catastrophic_stop
+                )
+                if not catastrophic_runner_break:
+                    if pos.proven_runner_hard_exit_breach_at <= 0:
+                        pos.proven_runner_hard_exit_breach_at = now_ts
+                        logger.info(
+                            "BracketExecutor: proven-runner hard-exit confirm started  "
+                            "asset={}  mark={:.4f}  floor={:.4f}  confirm={:.1f}s  "
+                            "position_id={}",
+                            pos.asset,
+                            mark,
+                            proven_floor,
+                            proven_runner_confirm_seconds,
+                            pos.position_id,
+                        )
+                        return
+                    breach_elapsed = now_ts - pos.proven_runner_hard_exit_breach_at
+                    if breach_elapsed < proven_runner_confirm_seconds:
+                        logger.info(
+                            "BracketExecutor: proven-runner hard-exit deferred  "
+                            "asset={}  mark={:.4f}  floor={:.4f}  elapsed={:.1f}s/{:.1f}s  "
+                            "position_id={}",
+                            pos.asset,
+                            mark,
+                            proven_floor,
+                            breach_elapsed,
+                            proven_runner_confirm_seconds,
+                            pos.position_id,
+                        )
+                        return
+                else:
+                    pos.proven_runner_hard_exit_breach_at = 0.0
+            else:
+                pos.proven_runner_hard_exit_breach_at = 0.0
+        else:
+            pos.proven_runner_hard_exit_breach_at = 0.0
 
         if not (stop_hit or final_window_loss):
             return

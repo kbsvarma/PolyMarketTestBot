@@ -629,6 +629,13 @@ class CryptoDirectionConfig(BaseModel):
     # danger floor.  0.45 means: if the opposite side has already bounced above
     # 45c, keep holding the runner until price either recovers or breaks the floor.
     proven_runner_opposite_cap: float = 0.45
+    # If a proven runner briefly dips below the ordinary hard-stop floor, require
+    # a short confirmation window before selling. This prevents a proven winner
+    # from being dumped on a transient pullback while preserving a catastrophic
+    # immediate-out if the move truly breaks.
+    proven_runner_hard_exit_enabled: bool = False
+    proven_runner_hard_exit_confirm_seconds: float = 0.0
+    proven_runner_hard_exit_catastrophic_stop: float = 0.0
     # ── Post-bracket optimizer (feature-flagged) ───────────────────────────
     # This math-bot layer only runs after BRACKET_COMPLETE. It should never
     # interfere with live momentum / rescue flow before the bracket is locked.

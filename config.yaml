@@ -449,6 +449,14 @@ crypto_direction_profiles:
                                            # side above 45c while the momentum leg is still above the pre-arm danger floor.
                                            # Prevents "safe_y armed earlier, opposite now expensive, original bet still wins"
                                            # brackets from fighting proven runners at bad prices.
+    proven_runner_hard_exit_enabled: true  # If a proven runner briefly dips below the ordinary hard-stop floor,
+                                           # require confirmation before selling. This stops the new/old exit stack
+                                           # conflict where runner-profit-lock held but hard exit still dumped the trade.
+    proven_runner_hard_exit_confirm_seconds: 8.0
+                                           # Needs to stay below the short pullback duration, but above 1-2 noisy polls.
+                                           # Start conservative and easy to revert/tune in config only.
+    proven_runner_hard_exit_catastrophic_stop: 0.40
+                                           # If a proven runner truly breaks below 40c, do not wait — exit immediately.
     post_bracket_optimizer_enabled: false  # Feature-flagged math-bot layer. Only runs after BRACKET_COMPLETE.
     post_bracket_optimizer_log_only: false # Observation mode for tuning. When true, logs candidates but never trades.
     post_bracket_harvest_enabled: false    # Late loser harvester. Keep off until tuned on real logs.
