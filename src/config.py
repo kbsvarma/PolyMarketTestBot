@@ -548,6 +548,8 @@ class CryptoDirectionConfig(BaseModel):
     hard_exit_emergency_min_sell_price: float = 0.40
     hard_exit_retry_cooldown_seconds: float = 2.0
     hard_exit_dust_shares: float = 0.25
+    stop_loss_resting_enabled: bool = False
+    stop_loss_cancel_recovery_price: float = 0.0
     hard_exit_final_seconds: int = 30
     # Post-fill grace period: suppresses ordinary stop for N seconds after Phase-1
     # fill, preventing premature exits on the wide bid-ask spread right after a FOK
@@ -562,11 +564,26 @@ class CryptoDirectionConfig(BaseModel):
     rescue_trigger_drop_cents: float = 0.06   # e.g. YES@0.58 → rescue triggers at 0.52
     rescue_confirm_seconds: float = 3.0       # price must stay below trigger for N seconds before buying
     rescue_max_no_price: float = 0.65         # don't buy NO above 0.65 (P1+rescue > 1.23)
+    # Wider emergency cap used only while tokens are not sellable yet, or for
+    # a very short grace right after sell-ready. Prevents the "no defense during
+    # the 120s window" failure mode without loosening normal rescue economics.
+    rescue_emergency_pre_sell_cap: float = 0.0
+    rescue_pre_sell_catastrophe_cap: float = 0.0
+    rescue_pre_sell_catastrophe_last_seconds: float = 0.0
+    rescue_post_sell_ready_grace_seconds: float = 0.0
+    rescue_post_sell_ready_dead_bid_floor: float = 0.0
     # If entry + opposite_ask > this value when rescue would execute, skip the fill
     # and let the position settle naturally.  0.0 = disabled.
     # At 1.03: a 0.58 entry only rescues when NO <= 0.45 (bracket ≤ 1.03).
     # Prevents locking in guaranteed -$1.00+ losses from expensive rescues.
     rescue_max_bracket_cost: float = 0.0
+    # After this many consecutive failed rescue sell attempts, bypass the opposite-price
+    # ceiling and force-buy the opposite side at market (nuclear bracket exit).
+    # A capped bracket loss (e.g. -$1.30) beats riding to $0.00 (-$2.77).
+    rescue_nuclear_sell_fail_threshold: int = 5
+    rescue_sell_retry_window_seconds: float = 10.0
+    rescue_sell_max_attempts_per_window: int = 2
+    rescue_sell_max_total_attempts: int = 6
 
     # ── BTC-lead rescue (early trigger via BTC consecutive ticks) ─────────────
     # When btc_rescue_early_enabled=true, the Polymarket confirmation window is
@@ -600,6 +617,37 @@ class CryptoDirectionConfig(BaseModel):
     min_net_bracket_target: float = -0.10
 
     # ── Early exit layers ────────────────────────────────────────────────────
+    runner_profit_lock_enabled: bool = False
+    # Only fires on positions that NEVER armed Phase 2 but still ran strongly
+    # in our favour. Prices are expressed in dollars/cents-on-the-dollar.
+    # Example: entry 0.55, peak 0.65 => favourable move = 0.10.
+    runner_profit_lock_min_favorable_cents: float = 0.08
+    runner_profit_lock_giveback_cents: float = 0.04
+    # Once a trade has clearly proven itself (safe_y armed, or a large favorable
+    # excursion even if safe_y was missed), do not buy the opposite side at an
+    # already-expensive price while the momentum leg is still above its pre-arm
+    # danger floor.  0.45 means: if the opposite side has already bounced above
+    # 45c, keep holding the runner until price either recovers or breaks the floor.
+    proven_runner_opposite_cap: float = 0.45
+    # ── Post-bracket optimizer (feature-flagged) ───────────────────────────
+    # This math-bot layer only runs after BRACKET_COMPLETE. It should never
+    # interfere with live momentum / rescue flow before the bracket is locked.
+    post_bracket_optimizer_enabled: bool = False
+    post_bracket_optimizer_log_only: bool = False
+    post_bracket_harvest_enabled: bool = False
+    post_bracket_harvest_time_remaining_seconds: float = 45.0
+    post_bracket_harvest_loser_bid_max: float = 0.10
+    post_bracket_harvest_winner_ask_min: float = 0.90
+    post_bracket_harvest_min_target_margin_pct: float = 0.0
+    # Preserve at least this much guaranteed floor after any post-bracket trim.
+    # 0.0 means "never spend a non-negative floor below flat" by default.
+    post_bracket_harvest_min_floor_target_usd: float = 0.0
+    # Extra guard against dust / ghost trades. The optimizer only trims if it
+    # can sell at least this many shares without violating the floor target.
+    post_bracket_harvest_min_sell_shares: float = 1.0
+    # Rollout guard: even when conditions are met, never trim more than this
+    # many shares in one post-bracket harvest attempt.
+    post_bracket_harvest_max_sell_shares: float = 1.0
     shallow_reversal_drop_threshold: float = 0.02  # cents drop from peak to trigger reversal sell (Layer 1)
     reversal_exit_buffer: float = 0.01             # buffer below armed threshold before Layer 2 reversal exit fires
     crossback_stop_buffer: float = 0.05            # cents below entry to trigger crossback stop (Layer 3)
@@ -607,6 +655,7 @@ class CryptoDirectionConfig(BaseModel):
     # post-fill orderbook noise.  Does NOT inherit hard_exit_min_hold_seconds
     # (which can be 45s) — the crossback must fire quickly when price collapses.
     crossback_min_hold_seconds: float = 3.0        # grace period before crossback can fire (seconds)
+    settlement_hedge_enabled: bool = False          # buy opposite side during 120s token settlement window
 
     # ── Confirmation gate (signal delay before Phase 1) ───────────────────
     # After the signal fires, sleep this many seconds before placing Phase 1.
