@@ -119,3 +119,76 @@ git diff stable-shadow-v1
 - [ ] Confirm Phase 2 arms earlier: windows with YES bouncing to 0.59 should show `safe level reclaimed` with NO < 0.42
 - [ ] Whipsaw rate in next 50 windows should be < 30% (was 60% pre-fixes)
 - [ ] Shadow PnL positive over any rolling 20-window period
+
+---
+
+# 🔖 Runner Checkpoint — `runner-resting-stop-v1`
+
+**Date:** March 30, 2026  
+**Scope:** `polymarket_btc_5m_runner` live runner  
+**Purpose:** clean rollback point for the sell-only runner with balance-aware resting stops
+
+## Core Runner Philosophy
+
+- No profitable-runner reversal exits.
+- No opposite-side brackets / hedges.
+- Only loss-side SOS and final hard backstop behavior.
+- Winners are allowed to run to settlement unless the trade becomes a true loser.
+
+## Active Runner Exit Model
+
+- **Normal SOS:** `entry - 0.15`
+- **Resting stop armed:** `3c` above the SOS line
+- **Resting stop posted:** at the actual SOS price
+- **Recovery cancel:** cancel the resting stop if price recovers `5c` above the SOS line
+- **Escalation:** if the resting stop is still unfilled after `1.5s` once fully breached, escalate into sweep sell
+- **Runner sell readiness:** based on actual visible/spendable token state, not the old 120s runner timer
+
+## Active Runner Entry / Execution
+
+```yaml
+profile: polymarket_btc_5m_runner
+phase1_shares: 3.0
+confidence_shares_low: 3.0
+confidence_shares_mid: 3.0
+confidence_shares_high: 3.0
+entry_range_low: 0.54
+entry_range_high: 0.64
+stretch_entry_range_high: 0.64
+phase1_max_chase_cents: 0.02
+phase1_follow_taker_retry_attempts: 2
+runner_stop_loss_cents: 0.15
+runner_stop_loss_resting_enabled: true
+runner_stop_loss_resting_arm_cents: 0.03
+runner_stop_loss_resting_recovery_cents: 0.05
+runner_stop_loss_resting_max_wait_seconds: 1.5
+```
+
+## Important Execution Fixes Included
+
+- Resting runner stop is **balance-aware**:
+  - if Polymarket reports `balance: ...` lower than requested size
+  - repost immediately at the smaller spendable size
+  - do not waste multiple loops failing at nominal size
+- Sweep sell is also balance-aware and shrinks to reported available balance.
+- Runner no longer uses profitable `PROOF_LOSS_SOS` style exits.
+
+## Candidate Filter Checkpoint
+
+These are the next filters to restore if we want to improve selection without
+changing the current runner exit model:
+
+- **Minimum confidence:** `>= 4`
+- **Maximum entry price:** `<= 0.59`
+
+On the recent sample this pair:
+
+- removed **5 recent losers**
+- removed **0 recent winners**
+- improved the sample from about **`+$0.25`** to about **`+$2.73`**
+
+## What This Checkpoint Is Good For
+
+- Downside now clusters around roughly **`-$0.46` to `-$0.49`** instead of the older collapse-to-`0.20s` behavior.
+- Recent full winners still reach roughly **`+$1.3` to `+$1.45`**.
+- This is the current baseline if we want to test entry filters next instead of more exit surgery.

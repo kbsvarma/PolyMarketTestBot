@@ -101,6 +101,36 @@ def _identify_token_side(info: MarketInfo) -> str:
         return "UNKNOWN"
 
 
+def _extract_rest_fallback_price(data: Any) -> float:
+    """
+    Extract a spot price from common REST payload formats.
+
+    Supports:
+      - Binance / Binance.US: {"price": "66432.31"}
+      - Coinbase: {"data": {"amount": "66432.31"}}
+    """
+    if isinstance(data, dict):
+        raw_price = data.get("price")
+        if raw_price is not None:
+            try:
+                price = float(raw_price)
+                return price if price > 0 else 0.0
+            except Exception:
+                return 0.0
+
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            raw_amount = nested.get("amount")
+            if raw_amount is not None:
+                try:
+                    price = float(raw_amount)
+                    return price if price > 0 else 0.0
+                except Exception:
+                    return 0.0
+
+    return 0.0
+
+
 # ---------------------------------------------------------------------------
 # AssetWatcher — watches a single asset (BTC or ETH)
 # ---------------------------------------------------------------------------
@@ -465,21 +495,52 @@ class AssetWatcher:
         except Exception:
             pass
 
-        url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
+        base_asset = "".join(ch for ch in symbol if ch.isalpha())
+        if base_asset.endswith("USDT"):
+            base_asset = base_asset[:-4]
+        elif base_asset.endswith("USD"):
+            base_asset = base_asset[:-3]
+        base_asset = (base_asset or self.asset).upper()
+
+        candidates = [
+            ("binance", f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"),
+            ("binance_us", f"https://api.binance.us/api/v3/ticker/price?symbol={symbol}"),
+            ("coinbase", f"https://api.coinbase.com/v2/prices/{base_asset}-USD/spot"),
+        ]
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    data = await resp.json()
-                    price = float(data["price"])
-                    if price > 0:
-                        self._rest_fallback_price = price
-                        logger.info(
-                            "RTDS stale — using Binance REST fallback price={}",
-                            price,
+                for source, url in candidates:
+                    try:
+                        async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                            data = await resp.json()
+                            price = _extract_rest_fallback_price(data)
+                            if price > 0:
+                                self._rest_fallback_price = price
+                                logger.info(
+                                    "RTDS stale — using REST fallback source={} price={}",
+                                    source,
+                                    price,
+                                )
+                                return
+                            logger.debug(
+                                "REST fallback payload missing price asset={} symbol={} source={} status={} payload={}",
+                                self.asset,
+                                symbol,
+                                source,
+                                getattr(resp, "status", 0),
+                                data,
+                            )
+                    except Exception as source_exc:
+                        logger.debug(
+                            "REST fallback source failed asset={} symbol={} source={} error={}",
+                            self.asset,
+                            symbol,
+                            source,
+                            source_exc,
                         )
         except Exception as exc:
             logger.debug(
-                "Binance REST fallback fetch failed asset={} symbol={} error={}",
+                "REST fallback fetch failed asset={} symbol={} error={}",
                 self.asset, symbol, exc,
             )
 
@@ -499,6 +560,16 @@ class AssetWatcher:
     def rtds_is_fresh(self) -> bool:
         """True if the Binance price feed is live and not stale."""
         return self._rtds.snapshot().is_fresh()
+
+    def asset_feed_is_ready(self) -> bool:
+        """
+        True if we have a fresh asset price from either source:
+          - live Binance websocket
+          - recent REST fallback price
+        """
+        if self.rtds_is_fresh():
+            return True
+        return self._rest_fallback_price > 0 and (time.time() - self._last_rest_poll_ts) <= 10.0
 
     def prices_are_fresh(self) -> bool:
         """True if YES/NO orderbook prices were refreshed recently."""
@@ -533,7 +604,7 @@ class AssetWatcher:
         """True if all required data is available and fresh."""
         return (
             self._market_resolved
-            and self.rtds_is_fresh()
+            and self.asset_feed_is_ready()
             and self.prices_are_fresh()
             and self._yes_ask > 0
             and self._no_ask > 0
@@ -549,7 +620,7 @@ class AssetWatcher:
         """
         if not self._market_resolved:
             return "market_unresolved"
-        if not self.rtds_is_fresh():
+        if not self.asset_feed_is_ready():
             return "asset_feed_stale"
         if not self.prices_are_fresh():
             return "orderbook_refresh_stale"

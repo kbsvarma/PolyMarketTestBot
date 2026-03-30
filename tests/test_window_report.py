@@ -145,6 +145,58 @@ def test_live_report_uses_actual_share_count_from_execution_summary(tmp_path) ->
     assert "Outcome source:** `market_outcome_prices`" in content
 
 
+def test_report_shows_phase_and_reversal_summary_line(tmp_path) -> None:
+    report_path = tmp_path / "window_report.md"
+    eval_path = tmp_path / "evaluations.jsonl"
+    eval_path.write_text("", encoding="utf-8")
+    writer = WindowReportWriter(
+        report_path=str(report_path),
+        report_shares=5.0,
+        live_execution=True,
+        execution_mode="live",
+        window_duration_seconds=300,
+    )
+
+    writer.record_window_close(
+        window_ts=1_700_000_000,
+        asset="BTC",
+        asset_open=84_000.0,
+        asset_close=84_500.0,
+        yes_ask_final=0.99,
+        no_ask_final=0.01,
+        last_signal_event={
+            "momentum_side": "YES",
+            "momentum_price": 0.55,
+            "observation": {},
+        },
+        eval_log_path=str(eval_path),
+        yes_won=True,
+        execution_summary={
+            "phase": "BRACKET_COMPLETE",
+            "execution_mode": "live",
+            "phase1_filled": True,
+            "phase2_filled": True,
+            "actual_pnl_usd": 0.40,
+            "p1_shares": 5.0,
+            "p1_fill_price": 0.55,
+            "p2_fill_price": 0.42,
+            "phase1_reached_momentum_price": 0.61,
+            "phase2_reached_momentum_price": 0.69,
+            "peak_momentum_price": 0.72,
+            "reversal_peak_momentum_price": 0.72,
+            "reversal_momentum_price": 0.67,
+            "reversal_action": "FAK_BUY_OPPOSITE",
+            "reversal_action_attempt_price": 0.42,
+            "reversal_action_fill_price": 0.41,
+            "safe_opposite_price": 0.35,
+        },
+    )
+
+    content = report_path.read_text(encoding="utf-8")
+    assert "Phase summary:** P0 @ 0.550 · safe_y reached @ 0.610 · ideal_y reached @ 0.690 · max 0.720 · reversal 0.670" in content
+    assert "Reversal action:** FAK buy opposite · attempt @ 0.420 · fill @ 0.410" in content
+
+
 def test_shadow_report_uses_failed_execution_summary_instead_of_snapshot(tmp_path) -> None:
     report_path = tmp_path / "window_report.md"
     eval_path = tmp_path / "evaluations.jsonl"
@@ -549,6 +601,58 @@ def test_report_calls_out_unfilled_hard_exit_attempt_before_close(tmp_path) -> N
 
     content = report_path.read_text(encoding="utf-8")
     assert "Hard exit:** attempted (reason=`STOP_50C`), but no live sell filled before close" in content
+
+
+def test_live_report_shows_sos_and_sell_timing(tmp_path) -> None:
+    report_path = tmp_path / "window_report.md"
+    eval_path = tmp_path / "evaluations.jsonl"
+    eval_path.write_text("", encoding="utf-8")
+    writer = WindowReportWriter(
+        report_path=str(report_path),
+        report_shares=3.0,
+        live_execution=True,
+        execution_mode="live",
+        window_duration_seconds=300,
+    )
+
+    writer.record_window_close(
+        window_ts=1_700_000_000,
+        asset="BTC",
+        asset_open=84_000.0,
+        asset_close=83_900.0,
+        yes_ask_final=0.45,
+        no_ask_final=0.55,
+        last_signal_event={
+            "momentum_side": "YES",
+            "entry_model": "lag",
+            "momentum_price": 0.54,
+            "observation": {"min_momentum_price": 0.42},
+        },
+        eval_log_path=str(eval_path),
+        yes_won=False,
+        execution_summary={
+            "phase": "HARD_EXITED",
+            "execution_mode": "live",
+            "phase1_filled": True,
+            "phase2_filled": False,
+            "actual_pnl_usd": -0.30,
+            "p1_shares": 3.1,
+            "p1_fill_price": 0.54,
+            "hard_exit_reason": "RUNNER_SELL_MATCHED@0.4300",
+            "hard_exit_fill_price": 0.43,
+            "runner_sos_triggered": True,
+            "runner_sos_reason": "DYNAMIC_STOP_SOS",
+            "runner_sos_triggered_at": 1_700_000_012.0,
+            "runner_sell_first_attempt_ts": 1_700_000_013.5,
+            "runner_sell_filled_at": 1_700_000_016.0,
+        },
+    )
+
+    content = report_path.read_text(encoding="utf-8")
+    assert "SOS:** triggered (reason=`DYNAMIC_STOP_SOS`" in content
+    assert "Sell timing:** first call `" in content
+    assert "filled `" in content
+    assert "delay `2.5s`" in content
 
 
 def test_report_uses_dominant_blocker_and_near_misses_for_no_signal(tmp_path) -> None:

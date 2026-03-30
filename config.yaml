@@ -305,7 +305,7 @@ crypto_direction:
   phase2_ask_gate_enabled: true       # only attempt Phase 2 FOK when ask is within 2¢ of target; set false to revert
   max_concurrent_brackets: 1         # max open bracket positions across all assets
   phase1_shares: 5.0                 # target Phase 1 size on liquid windows
-  min_bracket_shares: 5.0            # minimum executable Phase 1 size; if visible depth is below this, skip
+  min_bracket_shares: 1.0            # accept partial fills — try 5, take whatever fills ≥1 share
   phase1_entry_style: FOLLOW_TAKER   # FOK — immediate fill, captures Binance lag
   phase1_max_chase_cents: 0.01       # tighten 5m live lift back to 1c; recent 2c catch-up fills were getting us into weaker paths
   phase1_follow_taker_retry_attempts: 1      # one bounded retry after a clean non-fill; request exceptions now reconcile before retrying
@@ -355,12 +355,12 @@ crypto_direction_profiles:
     window_duration_seconds: 300
     window_settle_seconds: 15
     time_gate_minutes: 1.0
-    entry_range_low: 0.45               # Lowered from 0.55: allows cheap-side entries (YES@0.45 or NO@0.45)
-                                        # when market is moderately one-sided. Rescue still works:
-                                        # entry@0.45, rescue at 0.39 (6c), opposite at ~0.61 → cost=1.06, max -$0.60.
-    entry_range_high: 0.55              # Hard ceiling — two-zone analysis: >0.55 EV negative. Zone D (>0.58) always negative.
-    entry_core_range_high: 0.55
-    stretch_entry_range_high: 0.55
+    entry_range_low: 0.51               # Raised from 0.45: sub-0.51 entries have disproportionate rescue risk.
+                                        # At 0.45 entry, rescue trigger is 0.41, opposite already at 0.55+ → expensive hedge.
+                                        # At 0.51+, rescue trigger ~0.47, opposite ~0.49 → within rescue_max_no_price cap (0.50) → clean hedge.
+    entry_range_high: 0.57              # Slightly wider 5m lane to recover the near-miss 56-57c signals seen in recent live windows.
+    entry_core_range_high: 0.56         # Keep the core lane tighter; only 56-57c prints use the stretch path.
+    stretch_entry_range_high: 0.57
     stretch_min_asset_move_pct: 0.00025 # RESTORED to original. Was 0.0015 (wrong — 6x too high, same root cause as core threshold)
     stretch_min_chop_score: 0.66
     stretch_min_lag_gap: 0.03
@@ -380,15 +380,15 @@ crypto_direction_profiles:
     continuation_min_minutes_remaining: 1.5
     continuation_min_asset_move_pct: 0.00035
     continuation_min_chop_score: 0.66
-    continuation_max_momentum_price: 0.55
+    continuation_max_momentum_price: 0.57
     continuation_max_opposite_price: 0.44
     continuation_max_negative_lag_gap: 0.03
     continuation_hard_exit_grace_seconds: 0.0
-    phase1_max_chase_cents: 0.03           # Raised 1c→3c: signals at 0.54 need 3c to reach 0.57 best ask.
-                                           # With rescue_max_no_price=0.35, worst bracket=0.57+0.35=0.92 (8% margin). Safe.
+    phase1_max_chase_cents: 0.05           # Raised 3c→5c: FOK missing on 3c when ask moves 4-5c between signal and exchange.
+                                           # Signal@0.55 now submits at 0.60 — catches moves that 3c misses.
     phase1_follow_taker_retry_attempts: 1
     phase1_follow_taker_retry_to_strategy_cap: false
-    phase1_skip_depth_precheck: true       # Fix1: skip orderbook pre-check on attempt 0; submit FOK directly to save ~100-300ms latency
+    phase1_skip_depth_precheck: false      # Prefer visible-depth sizing on the first attempt so 5m can take thin but real fills
     phase1_lag_retry_multiplier: 0.5       # Fix2: on retry, chase up to signal_price + lag_gap*0.5 (capped at entry_range_high)
     # Exit guardrails — aligned with 15m fixes; all three exit paths use live bid stack
     hard_exit_min_sell_price: 0.10         # LOWERED Mar 25: back to 0.10 (was 0.35). With rescue ceiling at 0.35, hard exit is
@@ -402,8 +402,8 @@ crypto_direction_profiles:
                                            # (721b9ecd: NO@0.59, P2 GTC posted at 0.40, hard exit cancelled at 0.52 after 2s,
                                            #  price then tightened to 0.32 → missed 8.4% bracket). With resting-limit mode,
                                            #  P2 GTC is the primary protection; hard exit should be last-resort only.
-    min_bracket_shares: 1.0               # No hard 10-share requirement — accept any partial fill ≥1 share.
-                                           # If only 6 shares available at signal price, take 6. Rescue/P2 match Phase 1 fill size.
+    min_bracket_shares: 3.0               # Accept partial fills 3-5 shares. Try 5, accept anything ≥3.
+    phase1_entry_style: FOLLOW_TAKER_PARTIAL  # FAK: fills whatever depth exists, killed if below min_bracket_shares.
     btc_trend_filter_enabled: true         # Block entry when 60s BTC spot trend contradicts signal direction.
                                            # e.g., buying NO (BTC won't rise) while BTC trended UP last 60s → skip.
                                            # NEUTRAL is always allowed. Eliminates "BTC reversal already in progress" entries.
@@ -440,6 +440,10 @@ crypto_direction_profiles:
     settlement_hedge_enabled: false          # EXPLICITLY DISABLED via code guard (not just buffer trick).
                                            # 11 hedges analysed: 7 BAD (correct signals, cost $42.92) vs 4 GOOD (saved $19.65).
                                            # Net hedge damage: -$23.27. Hedge BUYS opposite during 120s settlement window — proven destructive.
+    phase0_early_hedge_enabled: false      # DISABLED: buying opp at 6c below entry locks negative margin (-12-15%). Data: 20 trades -$10.67.
+    phase0_early_hedge_buffer_cents: 0.06  # 55c entry -> defend around 49c. 48c entry -> defend around 42c.
+    phase0_early_hedge_min_floor_per_share: -0.10
+                                           # Normal design target: keep most Phase 0 losses around 10c/share.
     runner_profit_lock_enabled: true       # Protect strong winners that never arm Phase 2.
                                            # Example gap: NO@0.55 ran to 0.67 (+12c), never armed, then round-tripped to hard exit at 0.23.
                                            # This layer sells after a big favourable excursion gives back enough from peak.
@@ -464,12 +468,25 @@ crypto_direction_profiles:
     bracket_budget_enabled: true          # Opposite-leg fills must now clear an explicit floor budget.
     phase2_budget_min_floor_per_share: 0.03
                                           # Harvest brackets should lock at least +3c/share after fees.
+    phase2_budget_floor_tolerance_per_share: 0.0005
+                                          # Tiny float/rounding slack: lets 2.9963c/share brackets pass instead of failing
+                                          # by microscopic dust. Easy revert by setting back to 0.0.
+    phase2_reversal_budget_ladder_enabled: true
+                                          # Safe/ideal reversals now step down through profit -> flat -> small bounded loss
+                                          # instead of skipping the harvest entirely when the first +3c/share floor is too strict.
+    phase2_reversal_flat_floor_per_share: 0.00
+                                          # After the normal +3c/share target blocks, allow a flat-ish harvest before giving up.
+    phase2_reversal_safe_loss_floor_per_share: -0.05
+                                          # If only safe_y was reached, allow up to ~5c/share bounded loss on the reversal harvest.
+    phase2_reversal_ideal_loss_floor_per_share: -0.03
+                                          # If ideal_y was reached, keep the fallback tighter: flat to ~3c/share loss max.
     rescue_budget_min_floor_per_share: -0.08
                                           # Normal rescue should not lock more than ~8c/share loss.
-    rescue_emergency_budget_min_floor_per_share: -0.22
-                                          # Pre-sell emergency rescue can be uglier, but still bounded.
-    rescue_catastrophe_budget_min_floor_per_share: -0.28
-                                          # Last-ditch catastrophe rescue can spend more, but not blindly.
+    rescue_emergency_budget_min_floor_per_share: -0.10
+                                          # Emergency rescue now matches the normal design target: keep most losses
+                                          # around 10c/share even before sells unblock.
+    rescue_catastrophe_budget_min_floor_per_share: -0.15
+                                          # Disaster ceiling: allow up to 15c/share only in the bounded catastrophe lane.
     post_bracket_optimizer_enabled: false  # Feature-flagged math-bot layer. Only runs after BRACKET_COMPLETE.
     post_bracket_optimizer_log_only: false # Observation mode for tuning. When true, logs candidates but never trades.
     post_bracket_harvest_enabled: false    # Late loser harvester. Keep off until tuned on real logs.
@@ -492,22 +509,32 @@ crypto_direction_profiles:
     phase2_resting_limit_enabled: false    # Disabled in favour of peak_reversal_mode (OG design).
                                            # Resting GTC was filling IMMEDIATELY on breach (NO already below safe_y while YES still rising)
                                            # — locking small profits instead of letting runs go to ideal_y.
+    phase2_entry_style: FOLLOW_TAKER_PARTIAL
+                                           # Phase 2 now uses taker partials instead of pure FOK.
+                                           # If the full bracket cannot fill immediately, take what is available and retry the rest
+                                           # on later ticks instead of killing the whole harvest and washing the winner out.
     phase2_peak_reversal_mode: true        # OG design: arm at safe_y, tighten at ideal_y, BUY OPPOSITE only when YES reverses from peak.
                                            # Arms when (P1+NO) ≤ 0.95. Buys when YES drops phase2_peak_reversal_cents from its peak.
                                            # Lets winning trades run to 0.80-0.99 instead of locking at 0.63.
     phase2_peak_reversal_cents: 0.03       # Buy NO when YES falls 3c from its peak (e.g. YES peaked at 0.72 → buy when falls to 0.69)
                                            # Small enough to catch early reversals, large enough to ignore sub-second noise.
+    phase2_safe_peak_reversal_cents: 0.025  # Raised from 0.01: Phase 1 runners need 2.5c pullback before harvest.
+    phase2_ideal_peak_reversal_cents: 0.04  # Raised from 0.0225: Phase 2 runners need 4c fall from peak before harvest.
+                                           # e.g. YES peaks at 0.68 → must fall to 0.64 before Phase 2 fires.
+                                           # At 0.64, opposite ~0.36-0.37 → close to 0.35 target, passes budget check.
     phase2_virtual_arm_from_peak_enabled: true
                                            # New OG core fix: if the trade clearly ran deep into profit but the bot missed the
                                            # exact opposite-book snapshot, arm/tighten Phase 2 from the observed momentum peak.
                                            # Prevents “NO ran to 0.90 but safe_y never happened” failures.
-    phase2_virtual_arm_buffer_cents: 0.02
-                                           # Require the peak to clear the implied safe/ideal level by 2c before virtual arming.
-                                           # Keeps the feature focused on obvious strong runners, not noise.
+    phase2_virtual_arm_buffer_cents: 0.01
+                                           # Loosen the virtual-arm gate slightly so more real 60-64c runners get counted as
+                                           # safe_y / ideal_y candidates instead of stalling at the weaker safe-only path.
     phase2_min_locked_profit_per_share: 0.03  # 3c/share breathing room — arms later on more committed peaks
                                            # Raised from 0.01: gives winners more room to develop before bracketing.
                                            # At $0.55 entry: Phase2 arms when YES ≥ ~$0.62 (vs ~$0.58 at 0.01).
-    phase2_max_entry_price: 0.55           # matches entry_range_high (0.55)
+    phase2_max_entry_price: 0.0            # legacy/no-op; Phase 2 state tracking now runs for 55c fills too
+    phase2_target_profit_per_share: 0.08   # Slightly easier ideal_y target than the 10c global default so more clean winners
+                                           # tighten into the better bracket before reversing. Config-only and easy to revert.
     target_y_price: 0.33                   # ideal_y +1c from global default (0.34) — slightly better bracket target
     # ── Rescue bracket params ─────────────────────────────────────────────
     rescue_trigger_drop_cents: 0.20       # EXPERIMENT Mar 25: raised from 0.04 → 0.20 to let P1 run.
@@ -523,18 +550,23 @@ crypto_direction_profiles:
                                            # 3s filters single-tick spikes but acts fast enough to catch cheap NO prices
     rescue_deep_cross_ceiling_bypass_cents: 99.0   # TRULY DISABLED: must be huge, not 0! Code checks gap>=value, so 0.0=ALWAYS bypass. 99.0=never.
                                            # Bug: 0.0 caused rescue to fill at 0.68 (above 0.35 ceiling). 99.0 makes gap>=99 impossible.
-    rescue_max_no_price: 0.35             # EXPERIMENT Mar 25: lowered from 0.52 → 0.35.
-                                           # Data (Mar 24-25): rescue at 0.40-0.52 = -$66.61 net (83 trades, all losses).
-                                           # Rescue at ≤0.35 = +$1.50 net (9 trades). Rescue at ≤0.25 = +$7.82 (5 trades, all wins).
-                                           # At 0.35: opposite cheap → momentum at ~0.65 → reversal already underway → bracket locks profit.
-                                           # Combined with 20c drop trigger: rescue only fires AND executes on genuine deep reversals.
-                                           # Restore: set back to 0.52 (previous checkpoint commit).
-    rescue_emergency_pre_sell_cap: 0.65   # New split-regime rescue: while tokens are unsellable, allow bounded emergency
-                                          # rescue up to 65c. This is purely to avoid the 120s no-sell wipeout class.
-    rescue_pre_sell_catastrophe_cap: 0.70
-                                          # Catastrophe lane: only in the last 20s before sell-ready, allow an uglier
-                                          # but still bounded rescue up to 70c. This is specifically for the 66-69c
-                                          # disaster zone that otherwise becomes a full wipeout or dead-book dump.
+    rescue_max_no_price: 0.50             # Mar 28: raised from 0.35 → 0.50 to bound crash losses.
+                                           # At 0.35 rescue only fired when YES had run to 0.65+ (profit-lock, not loss-bound).
+                                           # At rescue trigger (entry-4c drop), NO is ~0.49 → above old 0.35 cap → rescue was blocked.
+                                           # Result: YES crashes from trigger to 0.25, sell book dead, full $2.75 loss.
+                                           # New 0.50 cap: rescue fires at trigger, buys NO@~0.49. Bracket ≤1.09, max loss ~$0.45.
+                                           # Combined with priority fix (buy NO before sell when within cap), crash is prevented.
+    rescue_emergency_pre_sell_cap: 0.60   # Re-enabled Mar 28 at controlled level (was 0.65, caused -$118.05).
+                                          # Old damage was from deep_cross_bypass (now 99.0) + nuclear (now capped) — not this cap.
+                                          # Within 120s: cap = max(rescue_max_no_price=0.50, 0.60) = 0.60. Buys NO up to 0.60.
+                                          # YES gaps to 0.45 → NO at 0.55 → within cap → bracket 1.10 → locked -$0.50 max loss.
+    rescue_pre_sell_catastrophe_cap: 0.01
+                                          # DISABLED: was 0.70 — catastrophe lane filled at 0.70 (bc=1.25, guaranteed -$1.25 loss).
+    rescue_pre_sell_catastrophe_max_loss_per_share: 0.25
+                                          # New catastrophe override: while sells are still blocked by settlement, allow an ugly hedge
+                                          # only if it still locks <=25c/share loss and materially beats a full washout.
+    rescue_pre_sell_catastrophe_min_improvement_per_share: 0.10
+                                          # Must improve the floor by at least 10c/share versus doing nothing.
     rescue_pre_sell_catastrophe_last_seconds: 20.0
     rescue_post_sell_ready_grace_seconds: 15.0
                                           # After sells unlock, give rescue 15s to avoid dumping into a dead bid instantly.
@@ -551,6 +583,12 @@ crypto_direction_profiles:
     rescue_sell_retry_window_seconds: 10.0
     rescue_sell_max_attempts_per_window: 2
     rescue_sell_max_total_attempts: 6
+    # Minimum bid accepted when ceiling-blocked forces a sell-path rescue.
+    # Prevents sells at 5¢/8¢ when the only reason we're selling is that the
+    # opposite side is too expensive to buy.  At those prices it's better to
+    # hold to settlement — there is still non-zero settlement value.
+    # Set to 0.0 to disable (legacy behaviour).
+    rescue_sell_minimum_bid: 0.15
     # ── BTC-lead rescue (early trigger via consecutive BTC ticks) ──────────
     # Bypasses the Polymarket confirmation window the moment BTC shows 3 consecutive
     # adverse ticks AND momentum_ask has already crossed the rescue threshold.
@@ -559,7 +597,7 @@ crypto_direction_profiles:
     # Math: if NO fires at 0.450 (Polymarket lagged) vs 0.470 (after reprice):
     #   bracket_cost = 0.580 + 0.450 = 1.030 → max loss = $0.30 on 10 shares
     #   vs standard path: 0.580 + 0.470 = 1.050 → max loss = $0.50
-    btc_rescue_early_enabled: true
+    btc_rescue_early_enabled: false        # DISABLED: BTC early rescue bypasses settlement window, buys at bad prices.
     btc_rescue_min_hold_seconds: 5.0      # [A] 5s breathing room before BTC rescue can fire.
                                           # Data showed 3.8s whipsaws with 1.0s gate — market hadn't established direction.
                                           # Real crashes are still detectable at 5s; sub-5s dips are mostly noise that recovers.
@@ -595,7 +633,8 @@ crypto_direction_profiles:
     # entry_filter_skip_lag_model MUST be here (profile root) — bracket executor
     # uses the full CryptoDirectionConfig, not the btc: sub-config.
     # Previous placement was in polymarket_btc_15m by mistake (wrong profile).
-    entry_filter_enabled: true
+    entry_filter_enabled: false          # 3-window fill experiment: bypass live entry vetoes so fired 5m signals turn into live attempts.
+    entry_filter_shadow_logging_enabled: true
     entry_filter_skip_lag_model: false     # Re-enabled: lag model CAN fire but must pass the gap_to_ceiling gate below.
                                            # Blocking lag entirely killed all signals (continuation_enabled=false = no other model).
                                            # Root issue was BAD entries (gap too large), not lag model itself.
@@ -718,7 +757,7 @@ crypto_direction_profiles:
     phase2_peak_reversal_mode: false       # OFF — pure hold-to-settlement
     phase2_peak_reversal_cents: 0.03
     phase2_min_locked_profit_per_share: 0.01
-    phase2_max_entry_price: 0.55
+    phase2_max_entry_price: 0.0
     # ── DISABLED: Rescue ─────────────────────────────────────────────────
     rescue_trigger_drop_cents: 99.0        # 99c drop = never triggers
     rescue_confirm_seconds: 1.0
@@ -764,49 +803,114 @@ crypto_direction_profiles:
     report_shares: 5.0
     phase1_shares: 5.0
     venue: "polymarket"
-    instance_name: "polymarket_btc_15m"
+    instance_name: "btc_15m"
     btc:
       slug_prefix: "btc-updown-15m"
-      min_asset_move_pct: 0.0006
+      min_asset_move_pct: 0.00010
     track_btc: true
     track_eth: false
     prefer_higher_liquidity: false
     window_duration_seconds: 900
     window_settle_seconds: 30
-    time_gate_minutes: 5.0
-    entry_range_low: 0.57
-    entry_range_high: 0.63
-    entry_core_range_high: 0.0
-    stretch_entry_range_high: 0.0
+    time_gate_minutes: 2.0
+    entry_range_low: 0.54
+    entry_range_high: 0.58
+    entry_core_range_high: 0.58
+    stretch_entry_range_high: 0.58
     stretch_min_asset_move_pct: 0.0
     stretch_min_chop_score: 0.0
     stretch_min_lag_gap: 0.0
     stretch_min_consecutive_polls: 1
     chop_window: 4
-    chop_min_score: 0.60
-    lag_threshold: 0.015
+    chop_min_score: 0.51
+    lag_threshold: -0.02
     continuation_enabled: true
-    continuation_min_minutes_remaining: 5.0
-    continuation_min_asset_move_pct: 0.00045
+    continuation_min_minutes_remaining: 4.0
+    continuation_min_asset_move_pct: 0.00008
     continuation_min_chop_score: 0.66
-    continuation_max_momentum_price: 0.63
+    continuation_max_momentum_price: 0.58
     continuation_max_opposite_price: 0.43
     continuation_max_negative_lag_gap: 0.04
     continuation_ignore_lag_veto: false
     continuation_hard_exit_grace_seconds: 0.0
-    phase1_max_chase_cents: 0.01
+    phase1_max_chase_cents: 0.02
     phase1_follow_taker_retry_attempts: 1
     phase1_follow_taker_retry_to_strategy_cap: false
-    hard_exit_emergency_min_sell_price: 0.40
+    phase1_skip_depth_precheck: true
+    phase1_lag_retry_multiplier: 0.5
+    settlement_hedge_enabled: false
+    phase0_early_hedge_enabled: true
+    phase0_early_hedge_buffer_cents: 0.08
+    phase0_early_hedge_min_floor_per_share: -0.10
+    runner_profit_lock_enabled: true
+    runner_profit_lock_min_favorable_cents: 0.10
+    runner_profit_lock_giveback_cents: 0.05
+    proven_runner_opposite_cap: 0.45
+    proven_runner_hard_exit_enabled: true
+    proven_runner_hard_exit_confirm_seconds: 12.0
+    proven_runner_hard_exit_catastrophic_stop: 0.42
+    proven_runner_rescue_strict_cap_only: true
+    bracket_budget_enabled: true
+    phase2_budget_min_floor_per_share: 0.03
+    phase2_budget_floor_tolerance_per_share: 0.0005
+    rescue_budget_min_floor_per_share: -0.08
+    rescue_emergency_budget_min_floor_per_share: -0.10
+    rescue_catastrophe_budget_min_floor_per_share: -0.15
+    phase2_resting_limit_enabled: false
+    phase2_entry_style: FOLLOW_TAKER_PARTIAL
+    phase2_peak_reversal_mode: true
+    phase2_peak_reversal_cents: 0.04
+    phase2_virtual_arm_from_peak_enabled: true
+    phase2_virtual_arm_buffer_cents: 0.015
+    phase2_min_locked_profit_per_share: 0.04
+    phase2_max_entry_price: 0.0
+    phase2_target_profit_per_share: 0.10
+    target_y_price: 0.31
+    phase2_fok_entry_buffer: 0.04
+    phase2_fok_retry_slippage: 0.04
+    entry_filter_enabled: true
+    entry_filter_skip_lag_model: false
+    entry_filter_max_gap_to_ceiling: 0.030
+    entry_filter_min_minutes_remaining: 5.0
+    shallow_reversal_drop_threshold: 0.02
+    reversal_exit_buffer: 0.01
+    crossback_stop_buffer: 0.08
+    use_websocket_feed: true
+    hard_exit_min_sell_price: 0.10
+    hard_exit_emergency_min_sell_price: 0.05
+    hard_exit_market_through_cents: 0.02
     hard_exit_dust_shares: 0.25
+    hard_exit_high_entry_price: 0.64
+    hard_exit_high_entry_stop_price: 0.54
+    hard_exit_min_hold_seconds: 0
+    hard_exit_min_hold_catastrophic_stop: 0.35
+    crossback_min_hold_seconds: 1.0
+    signal_confirmation_delay_seconds: 45.0
+    signal_confirmation_min_minutes_remaining: 1.5
     immediate_band_entry_enabled: false
-    poll_interval_seconds: 1.0
-    price_refresh_interval_seconds: 1.0
+    poll_interval_seconds: 0.5
+    price_refresh_interval_seconds: 0.5
     signal_event_log_path: "logs/crypto_signal_events_15m.jsonl"
     evaluation_log_path: "logs/crypto_signal_evaluations_15m.jsonl"
     window_report_path: "logs/window_report_15m.md"
     shadow_execution_log_path: "logs/bracket_trades_15m.jsonl"
     bracket_audit_log_path: "logs/bracket_trades_15m.jsonl"
+    max_concurrent_brackets: 2
+    max_entries_per_window: 2
+    rescue_trigger_drop_cents: 0.15
+    rescue_confirm_seconds: 0.50
+    rescue_deep_cross_ceiling_bypass_cents: 99.0
+    rescue_max_no_price: 0.35
+    rescue_emergency_pre_sell_cap: 0.55
+    rescue_pre_sell_catastrophe_cap: 0.60
+    rescue_pre_sell_catastrophe_last_seconds: 30.0
+    rescue_post_sell_ready_grace_seconds: 15.0
+    rescue_post_sell_ready_dead_bid_floor: 0.20
+    rescue_nuclear_sell_fail_threshold: 5
+    rescue_sell_retry_window_seconds: 10.0
+    rescue_sell_max_attempts_per_window: 2
+    rescue_sell_max_total_attempts: 6
+    rescue_sell_minimum_bid: 0.15
 
   polymarket_btc_15m:
     report_shares: 5.0
@@ -825,13 +929,12 @@ crypto_direction_profiles:
     window_duration_seconds: 900
     window_settle_seconds: 30
     time_gate_minutes: 2.0
-    entry_range_low: 0.60               # raised from 0.55: data shows 0.57-0.58 entries are 70-80% win rate
-                                        # vs 100% at 0.60+; filter out the noisier low-conviction signals
-    entry_range_high: 0.65  # was 0.63 — widens band to 65c; captures strong-momentum windows where
-                            # YES reaches 64-65c; Phase 2 margin check still gates unprofitable brackets;
-                            # hard_exit_high_entry_price=0.64 tightens stop to 54c for these fills
-    entry_core_range_high: 0.0
-    stretch_entry_range_high: 0.0
+    entry_range_low: 0.54               # Start slightly cheaper than the first draft so 15m stays closer to the
+                                        # 5m bounded-loss philosophy while still allowing later-confirming entries.
+    entry_range_high: 0.58              # Tightened from 0.61 after review: keep 15m out of the uglier 59-61c zone
+                                        # until live data proves the wider band is worth it.
+    entry_core_range_high: 0.58
+    stretch_entry_range_high: 0.58
     stretch_min_asset_move_pct: 0.0
     stretch_min_chop_score: 0.0
     stretch_min_lag_gap: 0.0
@@ -847,17 +950,44 @@ crypto_direction_profiles:
                                               # cut (0.00020→0.00010); requires at least 0.008% move before
                                               # continuation fires; chop+lag gates still gate quality
     continuation_min_chop_score: 0.66
-    continuation_max_momentum_price: 0.65  # was 0.63 — match new entry_range_high
+    continuation_max_momentum_price: 0.58
     continuation_max_opposite_price: 0.43
     continuation_max_negative_lag_gap: 0.04
     continuation_ignore_lag_veto: false
     continuation_hard_exit_grace_seconds: 0.0
     phase1_max_chase_cents: 0.02
     phase1_follow_taker_retry_attempts: 1
-    phase1_follow_taker_retry_to_strategy_cap: true
+    phase1_follow_taker_retry_to_strategy_cap: false
     phase1_skip_depth_precheck: true
     phase1_lag_retry_multiplier: 0.5
-    phase2_resting_limit_enabled: true
+    settlement_hedge_enabled: false
+    phase0_early_hedge_enabled: true
+    phase0_early_hedge_buffer_cents: 0.08  # Wider than 5m: 15m trades can wiggle more before becoming true failures.
+    phase0_early_hedge_min_floor_per_share: -0.10
+    runner_profit_lock_enabled: true
+    runner_profit_lock_min_favorable_cents: 0.10
+    runner_profit_lock_giveback_cents: 0.05
+    proven_runner_opposite_cap: 0.45
+    proven_runner_hard_exit_enabled: true
+    proven_runner_hard_exit_confirm_seconds: 12.0
+    proven_runner_hard_exit_catastrophic_stop: 0.42
+    proven_runner_rescue_strict_cap_only: true
+    bracket_budget_enabled: true
+    phase2_budget_min_floor_per_share: 0.03
+    phase2_budget_floor_tolerance_per_share: 0.0005
+    rescue_budget_min_floor_per_share: -0.08
+    rescue_emergency_budget_min_floor_per_share: -0.10
+    rescue_catastrophe_budget_min_floor_per_share: -0.15
+    phase2_resting_limit_enabled: false
+    phase2_entry_style: FOLLOW_TAKER_PARTIAL
+    phase2_peak_reversal_mode: true
+    phase2_peak_reversal_cents: 0.04
+    phase2_virtual_arm_from_peak_enabled: true
+    phase2_virtual_arm_buffer_cents: 0.015
+    phase2_min_locked_profit_per_share: 0.04
+    phase2_max_entry_price: 0.0
+    phase2_target_profit_per_share: 0.10
+    target_y_price: 0.31
     phase2_fok_entry_buffer: 0.04
     phase2_fok_retry_slippage: 0.04
     # Entry filter — tuned from live data: 29,948 eval cycles, 1 signal fired.
@@ -874,20 +1004,17 @@ crypto_direction_profiles:
     #     data showed 2 signals with gap > 0.025 both at 0% arm rate, but next cohort
     #     at 0.025-0.030 had better arm rates; 3c gap is still a meaningful quality gate.
     entry_filter_enabled: true
-    entry_filter_skip_lag_model: true      # FIX 2026-03-23: reverted to true. Lag model caused YES@0.65 entry with BTC falling → -$4.06.
-                                           # Lag fires when GBM-implied > actual price, but in strong trends the gap WIDENS before closing.
-                                           # Default was true for exactly this reason (lag arms 17% vs continuation 45%).
+    entry_filter_skip_lag_model: false     # Re-enabled for the bounded 15m design: recent live signals are being vetoed
+                                           # before Phase 1 opens, so 15m cannot collect real execution data.
+                                           # Other gates (confirmation, gap-to-ceiling, budgets) still constrain risk.
     entry_filter_max_gap_to_ceiling: 0.030 # was 0.025 — slight loosening based on cohort data
     entry_filter_min_minutes_remaining: 5.0 # was 7.0 — resting GTC needs ~3-4min; 5min is conservative
     shallow_reversal_drop_threshold: 0.02
     reversal_exit_buffer: 0.01             # 1c below armed threshold before reversal exit fires (Layer 2)
-    crossback_stop_buffer: 0.05
+    crossback_stop_buffer: 0.08
     use_websocket_feed: true
-    hard_exit_min_sell_price: 0.35             # FIX 2026-03-23: raised from 0.10. Floor at 35c = if book is gone below 35c,
-                                               # don't chase — let position settle. P2 bracket makes settlement safe anyway.
-                                               # 0.10 floor caused fill at 0.25 (YES@0.65 entry = -$4.06 loss).
-    hard_exit_emergency_min_sell_price: 0.30   # FIX 2026-03-23: raised from 0.01. Never sell below 30c on emergency retry.
-                                               # With P2 bracket, settling a losing P1 is better than panic-selling at 0.01.
+    hard_exit_min_sell_price: 0.10
+    hard_exit_emergency_min_sell_price: 0.05
     hard_exit_market_through_cents: 0.02       # enable mark-anchored floor extension (required for has_fallback_ladder gate)
     hard_exit_dust_shares: 0.25
     hard_exit_high_entry_price: 0.64      # explicit override: entries ≥64c use tighter stop
@@ -897,8 +1024,8 @@ crypto_direction_profiles:
     # Evidence: 3 hard exits today all fired within 0.25s at mark=0.50 (the post-fill
     # bid) — all on winning signals. Holding 45s costs at most 45s of exposure.
     # hard_exit_min_hold_catastrophic_stop=0.35 still fires if price genuinely collapses.
-    hard_exit_min_hold_seconds: 45        # grace period after Phase-1 fill before ordinary stop fires
-    hard_exit_min_hold_catastrophic_stop: 0.35  # emergency floor during grace period
+    hard_exit_min_hold_seconds: 0
+    hard_exit_min_hold_catastrophic_stop: 0.35
     crossback_min_hold_seconds: 1.0       # crossback/shallow-reversal grace: 1s to skip the single post-fill tick
                                           # (does NOT inherit hard_exit_min_hold_seconds=45 — must react fast)
     # ── Confirmation gate ─────────────────────────────────────────────────
@@ -909,8 +1036,8 @@ crypto_direction_profiles:
     signal_confirmation_delay_seconds: 45.0
     signal_confirmation_min_minutes_remaining: 1.5  # skip if <1.5 mins left post-gate
     immediate_band_entry_enabled: false
-    poll_interval_seconds: 0.25
-    price_refresh_interval_seconds: 0.25
+    poll_interval_seconds: 0.5
+    price_refresh_interval_seconds: 0.5
     signal_event_log_path: "logs/crypto_signal_events_pm_btc_15m.jsonl"
     evaluation_log_path: "logs/crypto_signal_evaluations_pm_btc_15m.jsonl"
     window_report_path: "logs/window_report_pm_btc_15m.md"
@@ -923,6 +1050,246 @@ crypto_direction_profiles:
     # Allow a second Phase-1 entry in the same window once the first bracket is
     # BRACKET_COMPLETE (both legs locked, position market-neutral, no added risk).
     max_entries_per_window: 2
+    rescue_trigger_drop_cents: 0.15
+    rescue_confirm_seconds: 0.50
+    rescue_deep_cross_ceiling_bypass_cents: 99.0
+    rescue_max_no_price: 0.35
+    rescue_emergency_pre_sell_cap: 0.55
+    rescue_pre_sell_catastrophe_cap: 0.60
+    rescue_pre_sell_catastrophe_last_seconds: 30.0
+    rescue_post_sell_ready_grace_seconds: 15.0
+    rescue_post_sell_ready_dead_bid_floor: 0.20
+    rescue_nuclear_sell_fail_threshold: 5
+    rescue_sell_retry_window_seconds: 10.0
+    rescue_sell_max_attempts_per_window: 2
+    rescue_sell_max_total_attempts: 6
+    rescue_sell_minimum_bid: 0.15
+
+  btc_1h:
+    report_shares: 5.0
+    phase1_shares: 5.0
+    venue: "polymarket"
+    instance_name: "btc_1h"
+    btc:
+      slug_prefix: "btc-updown-1h"
+      min_asset_move_pct: 0.00015
+    track_btc: true
+    track_eth: false
+    prefer_higher_liquidity: false
+    window_duration_seconds: 3600
+    window_settle_seconds: 60
+    time_gate_minutes: 10.0
+    entry_range_low: 0.54
+    entry_range_high: 0.58
+    entry_core_range_high: 0.58
+    stretch_entry_range_high: 0.58
+    stretch_min_asset_move_pct: 0.0
+    stretch_min_chop_score: 0.0
+    stretch_min_lag_gap: 0.0
+    stretch_min_consecutive_polls: 1
+    chop_window: 6
+    chop_min_score: 0.60
+    lag_threshold: -0.01
+    continuation_enabled: true
+    continuation_min_minutes_remaining: 15.0
+    continuation_min_asset_move_pct: 0.00012
+    continuation_min_chop_score: 0.68
+    continuation_max_momentum_price: 0.58
+    continuation_max_opposite_price: 0.42
+    continuation_max_negative_lag_gap: 0.05
+    continuation_ignore_lag_veto: false
+    continuation_hard_exit_grace_seconds: 0.0
+    phase1_max_chase_cents: 0.02
+    phase1_follow_taker_retry_attempts: 1
+    phase1_follow_taker_retry_to_strategy_cap: false
+    phase1_skip_depth_precheck: true
+    phase1_lag_retry_multiplier: 0.5
+    settlement_hedge_enabled: false
+    phase0_early_hedge_enabled: true
+    phase0_early_hedge_buffer_cents: 0.08
+    phase0_early_hedge_min_floor_per_share: -0.10
+    runner_profit_lock_enabled: true
+    runner_profit_lock_min_favorable_cents: 0.12
+    runner_profit_lock_giveback_cents: 0.06
+    proven_runner_opposite_cap: 0.45
+    proven_runner_hard_exit_enabled: true
+    proven_runner_hard_exit_confirm_seconds: 20.0
+    proven_runner_hard_exit_catastrophic_stop: 0.44
+    proven_runner_rescue_strict_cap_only: true
+    bracket_budget_enabled: true
+    phase2_budget_min_floor_per_share: 0.03
+    phase2_budget_floor_tolerance_per_share: 0.0005
+    rescue_budget_min_floor_per_share: -0.08
+    rescue_emergency_budget_min_floor_per_share: -0.10
+    rescue_catastrophe_budget_min_floor_per_share: -0.15
+    phase2_resting_limit_enabled: false
+    phase2_entry_style: FOLLOW_TAKER_PARTIAL
+    phase2_peak_reversal_mode: true
+    phase2_peak_reversal_cents: 0.05
+    phase2_virtual_arm_from_peak_enabled: true
+    phase2_virtual_arm_buffer_cents: 0.02
+    phase2_min_locked_profit_per_share: 0.04
+    phase2_max_entry_price: 0.0
+    phase2_target_profit_per_share: 0.10
+    target_y_price: 0.31
+    phase2_fok_entry_buffer: 0.04
+    phase2_fok_retry_slippage: 0.04
+    entry_filter_enabled: true
+    entry_filter_skip_lag_model: true
+    entry_filter_max_gap_to_ceiling: 0.035
+    entry_filter_min_minutes_remaining: 15.0
+    shallow_reversal_drop_threshold: 0.03
+    reversal_exit_buffer: 0.02
+    crossback_stop_buffer: 0.08
+    use_websocket_feed: true
+    hard_exit_min_sell_price: 0.10
+    hard_exit_emergency_min_sell_price: 0.05
+    hard_exit_market_through_cents: 0.02
+    hard_exit_dust_shares: 0.25
+    hard_exit_high_entry_price: 0.60
+    hard_exit_high_entry_stop_price: 0.50
+    hard_exit_min_hold_seconds: 0
+    hard_exit_min_hold_catastrophic_stop: 0.35
+    crossback_min_hold_seconds: 1.0
+    signal_confirmation_delay_seconds: 90.0
+    signal_confirmation_min_minutes_remaining: 10.0
+    immediate_band_entry_enabled: false
+    poll_interval_seconds: 1.0
+    price_refresh_interval_seconds: 1.0
+    signal_event_log_path: "logs/crypto_signal_events_1h.jsonl"
+    evaluation_log_path: "logs/crypto_signal_evaluations_1h.jsonl"
+    window_report_path: "logs/window_report_1h.md"
+    shadow_execution_log_path: "logs/bracket_trades_1h.jsonl"
+    bracket_audit_log_path: "logs/bracket_trades_1h.jsonl"
+    max_concurrent_brackets: 1
+    max_entries_per_window: 1
+    rescue_trigger_drop_cents: 0.12
+    rescue_confirm_seconds: 1.0
+    rescue_deep_cross_ceiling_bypass_cents: 99.0
+    rescue_max_no_price: 0.35
+    rescue_emergency_pre_sell_cap: 0.50
+    rescue_pre_sell_catastrophe_cap: 0.55
+    rescue_pre_sell_catastrophe_last_seconds: 60.0
+    rescue_post_sell_ready_grace_seconds: 30.0
+    rescue_post_sell_ready_dead_bid_floor: 0.20
+    rescue_nuclear_sell_fail_threshold: 5
+    rescue_sell_retry_window_seconds: 10.0
+    rescue_sell_max_attempts_per_window: 2
+    rescue_sell_max_total_attempts: 6
+    rescue_sell_minimum_bid: 0.20
+
+  polymarket_btc_1h:
+    report_shares: 5.0
+    phase1_shares: 5.0
+    venue: "polymarket"
+    instance_name: "polymarket_btc_1h"
+    btc:
+      slug_prefix: "btc-updown-1h"
+      min_asset_move_pct: 0.00015
+    track_btc: true
+    track_eth: false
+    prefer_higher_liquidity: false
+    window_duration_seconds: 3600
+    window_settle_seconds: 60
+    time_gate_minutes: 10.0
+    entry_range_low: 0.54
+    entry_range_high: 0.58
+    entry_core_range_high: 0.58
+    stretch_entry_range_high: 0.58
+    stretch_min_asset_move_pct: 0.0
+    stretch_min_chop_score: 0.0
+    stretch_min_lag_gap: 0.0
+    stretch_min_consecutive_polls: 1
+    chop_window: 6
+    chop_min_score: 0.60
+    lag_threshold: -0.01
+    continuation_enabled: true
+    continuation_min_minutes_remaining: 15.0
+    continuation_min_asset_move_pct: 0.00012
+    continuation_min_chop_score: 0.68
+    continuation_max_momentum_price: 0.58
+    continuation_max_opposite_price: 0.42
+    continuation_max_negative_lag_gap: 0.05
+    continuation_ignore_lag_veto: false
+    continuation_hard_exit_grace_seconds: 0.0
+    phase1_max_chase_cents: 0.02
+    phase1_follow_taker_retry_attempts: 1
+    phase1_follow_taker_retry_to_strategy_cap: false
+    phase1_skip_depth_precheck: true
+    phase1_lag_retry_multiplier: 0.5
+    settlement_hedge_enabled: false
+    phase0_early_hedge_enabled: true
+    phase0_early_hedge_buffer_cents: 0.08
+    phase0_early_hedge_min_floor_per_share: -0.10
+    runner_profit_lock_enabled: true
+    runner_profit_lock_min_favorable_cents: 0.12
+    runner_profit_lock_giveback_cents: 0.06
+    proven_runner_opposite_cap: 0.45
+    proven_runner_hard_exit_enabled: true
+    proven_runner_hard_exit_confirm_seconds: 20.0
+    proven_runner_hard_exit_catastrophic_stop: 0.44
+    proven_runner_rescue_strict_cap_only: true
+    bracket_budget_enabled: true
+    phase2_budget_min_floor_per_share: 0.03
+    phase2_budget_floor_tolerance_per_share: 0.0005
+    rescue_budget_min_floor_per_share: -0.08
+    rescue_emergency_budget_min_floor_per_share: -0.10
+    rescue_catastrophe_budget_min_floor_per_share: -0.15
+    phase2_resting_limit_enabled: false
+    phase2_entry_style: FOLLOW_TAKER_PARTIAL
+    phase2_peak_reversal_mode: true
+    phase2_peak_reversal_cents: 0.05
+    phase2_virtual_arm_from_peak_enabled: true
+    phase2_virtual_arm_buffer_cents: 0.02
+    phase2_min_locked_profit_per_share: 0.04
+    phase2_max_entry_price: 0.0
+    phase2_target_profit_per_share: 0.10
+    target_y_price: 0.31
+    phase2_fok_entry_buffer: 0.04
+    phase2_fok_retry_slippage: 0.04
+    entry_filter_enabled: true
+    entry_filter_skip_lag_model: true
+    entry_filter_max_gap_to_ceiling: 0.035
+    entry_filter_min_minutes_remaining: 15.0
+    shallow_reversal_drop_threshold: 0.03
+    reversal_exit_buffer: 0.02
+    crossback_stop_buffer: 0.08
+    use_websocket_feed: true
+    hard_exit_min_sell_price: 0.10
+    hard_exit_emergency_min_sell_price: 0.05
+    hard_exit_market_through_cents: 0.02
+    hard_exit_dust_shares: 0.25
+    hard_exit_high_entry_price: 0.60
+    hard_exit_high_entry_stop_price: 0.50
+    hard_exit_min_hold_seconds: 0
+    hard_exit_min_hold_catastrophic_stop: 0.35
+    crossback_min_hold_seconds: 1.0
+    signal_confirmation_delay_seconds: 90.0
+    signal_confirmation_min_minutes_remaining: 10.0
+    immediate_band_entry_enabled: false
+    poll_interval_seconds: 1.0
+    price_refresh_interval_seconds: 1.0
+    signal_event_log_path: "logs/crypto_signal_events_pm_btc_1h.jsonl"
+    evaluation_log_path: "logs/crypto_signal_evaluations_pm_btc_1h.jsonl"
+    window_report_path: "logs/window_report_pm_btc_1h.md"
+    shadow_execution_log_path: "logs/bracket_trades_pm_btc_1h.jsonl"
+    bracket_audit_log_path: "logs/bracket_trades_pm_btc_1h.jsonl"
+    max_concurrent_brackets: 1
+    max_entries_per_window: 1
+    rescue_trigger_drop_cents: 0.12
+    rescue_confirm_seconds: 1.0
+    rescue_deep_cross_ceiling_bypass_cents: 99.0
+    rescue_max_no_price: 0.35
+    rescue_emergency_pre_sell_cap: 0.50
+    rescue_pre_sell_catastrophe_cap: 0.55
+    rescue_pre_sell_catastrophe_last_seconds: 60.0
+    rescue_post_sell_ready_grace_seconds: 30.0
+    rescue_post_sell_ready_dead_bid_floor: 0.20
+    rescue_nuclear_sell_fail_threshold: 5
+    rescue_sell_retry_window_seconds: 10.0
+    rescue_sell_max_attempts_per_window: 2
+    rescue_sell_max_total_attempts: 6
+    rescue_sell_minimum_bid: 0.20
 
   kalshi_btc_5m:
     venue: "kalshi"
@@ -977,3 +1344,147 @@ crypto_direction_profiles:
     window_report_path: "logs/window_report_kalshi_btc_15m.md"
     shadow_execution_log_path: "logs/bracket_trades_kalshi_btc_15m.jsonl"
     bracket_audit_log_path: "logs/bracket_trades_kalshi_btc_15m.jsonl"
+
+  # ══════════════════════════════════════════════════════════════════════
+  # RUNNER STRATEGY: Phase 0 Protects, Proven Winners Fly
+  # ══════════════════════════════════════════════════════════════════════
+  # Inherits all settings from base config / polymarket_btc_5m via deep-merge.
+  # Only overrides the new runner-strategy flags.
+  #
+  # Key behaviour changes vs polymarket_btc_5m:
+  #   - Phase 2 markers track unconditionally (safe_y / ideal_y state updates)
+  #   - Phase 2 harvest DISABLED — no opposite-side buy on reversal
+  #   - Rescue BLOCKED once safe_y is reached (proven winner, not rescued)
+  #   - Runner profit-lock DISABLED — survivors allowed to fly to settlement
+  #   - Crossback stop effectively disabled (0.70 buffer = never fires)
+  #   - BTC Phase 2 early reversal explicitly disabled (harvest disabled)
+  #   - Safe-y emergency rescue OFF by default (enable after log evidence)
+  #
+  # To use: launch with --execute-crypto-instance polymarket_btc_5m_runner
+  # To revert to OG: launch with --execute-crypto-instance polymarket_btc_5m
+  # ══════════════════════════════════════════════════════════════════════
+  polymarket_btc_5m_runner:
+    # Runner strategy: Phase 0 protects, proven winners fly
+    # Inherits ALL polymarket_btc_5m settings then overrides only the runner flags.
+    # inherits_from is resolved in apply_crypto_direction_profile (src/config.py).
+    inherits_from: polymarket_btc_5m
+
+    # ── Identity / isolation ───────────────────────────────────────────────
+    instance_name: polymarket_btc_5m_runner
+    signal_event_log_path: "logs/crypto_signal_events_pm_btc_5m_runner.jsonl"
+    evaluation_log_path: "logs/crypto_signal_evaluations_pm_btc_5m_runner.jsonl"
+    window_report_path: "logs/window_report_pm_btc_5m_runner.md"
+    shadow_execution_log_path: "logs/bracket_trades_pm_btc_5m_runner.jsonl"
+    bracket_audit_log_path: "logs/bracket_trades_pm_btc_5m_runner.jsonl"
+
+    # ── Position sizing / concurrency ─────────────────────────────────────
+    report_shares: 5.0           # Reports should reflect the live 5-share target again
+    phase1_shares: 5.0           # Larger size so resting stop orders clear the exchange minimum more reliably
+    phase1_shares_strong: 5.0    # Keep all legacy size knobs aligned with the live 5-share runner
+    phase1_shares_weak: 5.0
+    confidence_shares_low: 5.0   # Executor applies confidence-tier sizing before phase1_shares; keep all tiers aligned at 5
+    confidence_shares_mid: 5.0
+    confidence_shares_high: 5.0
+    phase1_liquidity_fallback_shares: 3.0  # If 5-share entry fails on thin-book/no-match, retry once at 3 shares
+    max_concurrent_brackets: 1   # inherited from base but explicit: one position at a time
+    max_entries_per_window: 1    # prevents race condition where two signals fire 200ms apart
+                                 # in same window — both see 0 concurrent brackets and both fill
+
+    # ── Runner strategy flags ──────────────────────────────────────────────
+    # CORE PHILOSOPHY: Phase 0 (sells locked) → rescue if crash. After Phase 0 → hold to settlement.
+    #
+    # NOTE on Phase 2 markers: _update_phase2_markers() still runs every tick in this profile
+    # (it is called whenever phase2_harvest_enabled=false — bracket_executor.py:2907).
+    # safe_y / ideal_y values ARE computed internally. What this block ensures is that
+    # none of those marker values can trigger any execution or gate rescue:
+    #   - phase2_enabled=false  → _execute_phase2_harvest never runs (bracket_executor.py:2935)
+    #   - phase2_peak_reversal_mode=false → no reversal buy on momentum pullback from peak
+    #   - phase2_resting_limit_enabled=false → no resting GTC limit at safe_y
+    #   - btc_phase2_reversal_enabled=false → no BTC-momentum reversal exit
+    #   - proven_runner_rescue_strict_cap_only=false → rescue not gated by whether safe_y armed
+    # Markers compute; nothing acts on them.
+    phase2_enabled: false
+    phase2_harvest_enabled: false
+    phase2_peak_reversal_mode: false
+    phase2_resting_limit_enabled: false
+    btc_phase2_reversal_enabled: false
+
+    # Rescue / early hedge — disabled for runner. The runner state machine owns
+    # all exits now and never buys the opposite side.
+    phase0_early_hedge_enabled: false
+
+    # Rescue — unblocked from Phase 2 state entirely.
+    # proven_runner_rescue_strict_cap_only inherited true from 5m base: once safe_y armed
+    # it collapsed rescue to strict cap (0.50 only). Mar 28 12:05 trade: NO@0.56 armed
+    # safe_y at T+28s, rescue deferred every tick until sells unlocked at T+120s, mark
+    # had crashed to 0.12 → -$2.19. Set false so rescue fires on price threshold alone.
+    proven_runner_rescue_strict_cap_only: false
+    safe_y_emergency_rescue_enabled: false  # safe_y arming does not trigger emergency rescue
+
+    # Profit lock / crossback / reversal exits — all disabled
+    runner_profit_lock_enabled: false      # No sell-on-giveback
+    crossback_stop_buffer: 99.0            # 99c = never triggers (was 0.70 = "effective" but not definitive)
+
+    # Runner selection checkpoint: keep only the two gates that improved the
+    # recent sample materially without cutting the strong winners.
+    entry_filter_enabled: true
+    entry_filter_skip_lag_model: false
+    entry_filter_max_gap_to_ceiling: 0.0
+    entry_filter_min_minutes_remaining: 0.0
+    entry_filter_check_ema_trend: false
+    entry_filter_min_confidence_score: 4
+    entry_range_low: 0.54                    # Smoke test lane: start at 54c
+    entry_range_high: 0.59                   # Cap rich 60-64c entries; recent losses concentrated there
+    entry_core_range_high: 0.59
+    stretch_entry_range_high: 0.59           # Keep chase/retry logic inside the same hard ceiling.
+    immediate_band_entry_enabled: true
+    immediate_band_entry_low: 0.54
+    immediate_band_entry_high: 0.59
+    phase1_max_chase_cents: 0.02             # Allow up to 2c of bounded lift inside the 54-59c lane
+    phase1_follow_taker_retry_attempts: 2    # One extra retry prevents a single empty snapshot from killing a good test fill
+    phase1_follow_taker_retry_delay_seconds: 0.0
+
+    window_settle_seconds: 0
+    time_gate_minutes: 0.0
+    chop_min_score: 0.01                  # block the dead/flat 0.0 chop windows; recent sample removed 3 losers, 0 winners
+    btc_trend_filter_enabled: false
+    lag_threshold: -1.0
+    continuation_enabled: false
+    core_min_consecutive_polls: 1
+    stretch_min_consecutive_polls: 1
+    min_net_bracket_target: -1.0
+    btc:
+      min_asset_move_pct: 0.0
+
+    # ── Legacy hard-exit knobs (runner state machine owns exits instead) ───
+    # FINAL_30S_LOSS stays disabled so the runner does not panic-sell late in
+    # the window.  hard_exit_stop_price is no longer the runner floor; the
+    # runner uses a dynamic entry-relative stop below.
+    proven_runner_hard_exit_confirm_seconds: 0  # Remove 8s delay at hard floor.
+                                                # Mar 28 2:05 PM: peaked 0.84, reversed,
+                                                # 8s window let crash skip past 0.45 entirely.
+    hard_exit_final_seconds: 0
+    # proven_runner_hard_exit_enabled intentionally inherited from polymarket_btc_5m
+    # (true, 8s confirm, catastrophic_stop=0.40).  This is PROTECTIVE, not a
+    # clipper: it delays hard exit for proven runners rather than selling them
+    # immediately, and the catastrophic_stop at 0.40 still fires instantly.
+    # Do NOT override this to false — runners need the confirmation gate.
+
+    # ── Runner proof-line state machine ────────────────────────────────────
+    # Replaces Phase 2 / safe_y / ideal_y entirely for the runner profile.
+    # Single, clean state machine: prove first, then let it run.
+    runner_proof_threshold_cents: 0.05     # proof line = entry + 5c (e.g. 0.55 entry → 0.60 proof)
+    runner_peak_giveback_cents: 0.00       # disabled for runner: profitable pullbacks must not trigger an exit
+    runner_stop_loss_cents: 0.15           # dynamic stop = entry - 15c (e.g. 0.55 entry → 0.40 stop)
+    runner_stop_loss_grace_seconds: 5.0    # short fill-noise grace; if price stabilizes, avoid instant scratch
+    runner_stop_loss_resting_enabled: true # once price nears SOS, post a resting GTC sell at the stop price
+    runner_stop_loss_resting_arm_cents: 0.05  # arm earlier so the order is working before the book fully cracks
+    runner_stop_loss_resting_recovery_cents: 0.07 # keep a small gap above arm to avoid instant cancel/repost churn
+    runner_stop_loss_resting_max_wait_seconds: 1.5 # if stop is breached and resting sell still hasn't filled, escalate to the sweep path
+    runner_stop_loss_resting_min_shares: 5.0 # 3-share fallback entries use synthetic stop handling; GTC resting stop is unreliable below 5
+    runner_catastrophic_giveback_enabled: true   # narrow seatbelt for huge winners that fully round-trip back to proof
+    runner_catastrophic_min_favorable_cents: 0.12  # only arm after an unusually large favorable move
+    runner_catastrophic_giveback_cents: 0.10      # require a large giveback from the peak before selling
+    runner_catastrophic_proof_buffer_cents: 0.0   # only trigger once price is back at/below the proof area
+    runner_pre_proof_defense_cents: 0.05   # legacy fallback for non-dynamic runner configs only
+    runner_phase2_markers_enabled: false   # kill Phase 2 markers entirely — no competing state machine

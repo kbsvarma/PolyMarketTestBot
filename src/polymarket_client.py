@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
+import time
 from typing import Any
 
 try:
@@ -54,6 +55,7 @@ class PolymarketClient:
         self.client = self._build_http_client()
         self._sdk_init_error = ""
         self._preferred_signature_type: int | None = config.env.polymarket_signature_type
+        self._token_sell_allowance_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._sdk_client = self._build_sdk_client()
         self._bootstrap_live_order_signature_preferences()
 
@@ -572,7 +574,13 @@ class PolymarketClient:
             ),
         )
 
-    async def ensure_token_sell_allowance(self, token_id: str) -> dict[str, Any]:
+    async def ensure_token_sell_allowance(
+        self,
+        token_id: str,
+        *,
+        min_refresh_interval_seconds: float = 0.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
         """
         Refresh spendability for a conditional token before live sell orders.
 
@@ -583,6 +591,12 @@ class PolymarketClient:
         """
         if self._sdk_client is None or not token_id:
             return {}
+        if not force and min_refresh_interval_seconds > 0:
+            cached = self._token_sell_allowance_cache.get(token_id)
+            if cached is not None:
+                cached_ts, cached_payload = cached
+                if time.monotonic() - cached_ts <= float(min_refresh_interval_seconds):
+                    return dict(cached_payload)
         if not hasattr(self._sdk_client, "update_balance_allowance"):
             return {}
         attempts: list[dict[str, Any]] = []
@@ -624,6 +638,7 @@ class PolymarketClient:
             raise RuntimeError("; ".join(errors) if errors else "conditional allowance refresh unavailable")
         best = self._best_allowance_attempt(attempts)
         best["query_errors"] = errors
+        self._token_sell_allowance_cache[token_id] = (time.monotonic(), dict(best))
         return best
 
     async def _rpc_call(self, method: str, params: list[Any]) -> Any:
@@ -1155,14 +1170,27 @@ class PolymarketClient:
                 raise RuntimeError(f"Unable to fetch open orders in LIVE mode: {exc}") from exc
             return []
 
-    async def place_order(self, token_id: str, price: float, size: float, side: str, entry_style: str, client_order_id: str | None = None) -> dict[str, Any]:
+    async def place_order(
+        self,
+        token_id: str,
+        price: float,
+        size: float,
+        side: str,
+        entry_style: str,
+        client_order_id: str | None = None,
+        *,
+        refresh_allowance: bool = True,
+    ) -> dict[str, Any]:
         if not self.config.env.live_trading_enabled:
             raise RuntimeError("LIVE_TRADING_ENABLED is false.")
         if self._sdk_client is None or OrderArgs is None or OrderType is None:
             raise RuntimeError("py-clob-client is required for real live order placement.")
-        if side == "SELL":
+        if side == "SELL" and refresh_allowance:
             try:
-                await self.ensure_token_sell_allowance(token_id)
+                    await self.ensure_token_sell_allowance(
+                        token_id,
+                        min_refresh_interval_seconds=2.0,
+                    )
             except Exception:
                 # We still attempt the sell, but refreshing here materially
                 # improves the odds that stop-loss exits can be placed live.
@@ -1217,8 +1245,25 @@ class PolymarketClient:
     async def place_buy_order(self, token_id: str, price: float, size: float, entry_style: str, client_order_id: str | None = None) -> dict[str, Any]:
         return await self.place_order(token_id=token_id, price=price, size=size, side="BUY", entry_style=entry_style, client_order_id=client_order_id)
 
-    async def place_sell_order(self, token_id: str, price: float, size: float, entry_style: str, client_order_id: str | None = None) -> dict[str, Any]:
-        return await self.place_order(token_id=token_id, price=price, size=size, side="SELL", entry_style=entry_style, client_order_id=client_order_id)
+    async def place_sell_order(
+        self,
+        token_id: str,
+        price: float,
+        size: float,
+        entry_style: str,
+        client_order_id: str | None = None,
+        *,
+        refresh_allowance: bool = True,
+    ) -> dict[str, Any]:
+        return await self.place_order(
+            token_id=token_id,
+            price=price,
+            size=size,
+            side="SELL",
+            entry_style=entry_style,
+            client_order_id=client_order_id,
+            refresh_allowance=refresh_allowance,
+        )
 
     async def get_order_status(self, exchange_order_id: str) -> dict[str, Any]:
         if self._sdk_client is None or not hasattr(self._sdk_client, "get_order"):

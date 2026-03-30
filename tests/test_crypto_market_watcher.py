@@ -3,7 +3,12 @@ from __future__ import annotations
 import asyncio
 
 from src.config import CryptoDirectionConfig
-from src.crypto_market_watcher import AssetWatcher, CryptoMarketWatcher, current_window_ts
+from src.crypto_market_watcher import (
+    AssetWatcher,
+    CryptoMarketWatcher,
+    _extract_rest_fallback_price,
+    current_window_ts,
+)
 from src.models import MarketInfo, OrderbookLevel, OrderbookSnapshot
 
 
@@ -92,3 +97,32 @@ def test_asset_watcher_readiness_reason_is_specific() -> None:
 
     asyncio.run(watcher.resolve_market(current_window_ts(cfg.window_duration_seconds)))
     assert watcher.readiness_reason() == "asset_feed_stale"
+
+
+def test_extract_rest_fallback_price_supports_binance_and_coinbase_payloads() -> None:
+    assert _extract_rest_fallback_price({"price": "66432.31"}) == 66432.31
+    assert _extract_rest_fallback_price({"data": {"amount": "66432.31"}}) == 66432.31
+    assert _extract_rest_fallback_price({"code": 0, "msg": "blocked"}) == 0.0
+
+
+def test_asset_watcher_is_ready_with_recent_rest_fallback_price() -> None:
+    cfg = CryptoDirectionConfig()
+    watcher = AssetWatcher("BTC", cfg.btc, _FakeLookupClient(mode="both"), cfg)
+
+    asyncio.run(watcher.resolve_market(current_window_ts(cfg.window_duration_seconds)))
+    watcher._rest_fallback_price = 66432.31
+    watcher._last_rest_poll_ts = 1_000.0
+    watcher._last_price_ts = 1_000.0
+    watcher._yes_ask = 0.58
+    watcher._no_ask = 0.42
+
+    import src.crypto_market_watcher as watcher_mod
+
+    original_time = watcher_mod.time.time
+    watcher_mod.time.time = lambda: 1_005.0
+    try:
+        assert watcher.asset_feed_is_ready() is True
+        assert watcher.is_ready() is True
+        assert watcher.readiness_reason() == "ready"
+    finally:
+        watcher_mod.time.time = original_time

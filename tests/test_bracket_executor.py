@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+import src.bracket_executor as bracket_executor_module
 from src.bracket_executor import BracketExecutor, BracketPhase, BracketPosition
 from src.config import CryptoDirectionConfig
 from src.fees import max_profitable_opposite_price
@@ -20,7 +21,9 @@ class _DummyClient:
         self.allowance_refresh_calls: list[str] = []
         self.refresh_live_order_session_calls = 0
         self.open_orders: list[dict] = []
+        self.open_orders_sequence: list[list[dict]] = []
         self.positions: list[dict] = []
+        self.positions_sequence: list[list[dict]] = []
         self.next_buy_errors: list[str] = []
         self.next_buy_results: list[dict] = []
         self.next_buy_result: dict = {
@@ -77,6 +80,8 @@ class _DummyClient:
         size: float,
         entry_style: str,
         client_order_id: str | None = None,
+        *,
+        refresh_allowance: bool = True,
     ) -> dict:
         self.sell_calls.append(
             {
@@ -85,6 +90,7 @@ class _DummyClient:
                 "size": size,
                 "entry_style": entry_style,
                 "client_order_id": client_order_id,
+                "refresh_allowance": refresh_allowance,
             }
         )
         if self.next_sell_errors:
@@ -104,9 +110,13 @@ class _DummyClient:
         return self.orderbook
 
     async def get_open_orders(self) -> list[dict]:
+        if self.open_orders_sequence:
+            return list(self.open_orders_sequence.pop(0))
         return list(self.open_orders)
 
     async def get_positions(self) -> list[dict]:
+        if self.positions_sequence:
+            return list(self.positions_sequence.pop(0))
         return list(self.positions)
 
     async def ensure_token_sell_allowance(self, token_id: str) -> dict:
@@ -246,6 +256,48 @@ def test_phase1_follow_taker_uses_configured_chase_limit(tmp_path) -> None:
     assert client.buy_calls[0]["price"] == 0.59
 
 
+def test_phase1_request_exception_reconciles_from_positions(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_buy_errors = [
+        "Real live order placement failed: signature_type=1:py_clob_client.exceptions.PolyApiException:"
+        "PolyApiException[status_code=None, error_message=Request exception!]"
+    ]
+    client.positions_sequence = [
+        [],
+        [{
+            "market_id": "mkt-1",
+            "token_id": "yes-1",
+            "size": 5.0,
+            "avg_price": 0.56,
+        }],
+    ]
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    executor._AMBIGUOUS_PHASE1_RECONCILE_SECONDS = 0.01
+    executor._AMBIGUOUS_PHASE1_RECONCILE_POLL_SECONDS = 0.001
+
+    async def _fast_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(bracket_executor_module.asyncio, "sleep", _fast_sleep)
+
+    submitted = asyncio.run(executor.on_signal(_signal_event()))
+
+    assert submitted is True
+    assert client.refresh_live_order_session_calls == 1
+    positions = executor.active_positions()
+    assert len(positions) == 1
+    pos = positions[0]
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert pos.p1_fill_price == pytest.approx(0.56)
+    assert pos.p1_shares == pytest.approx(5.0)
+
+
 def test_phase1_follow_taker_does_not_chase_above_entry_band_high(tmp_path) -> None:
     client = _DummyClient()
     cfg = CryptoDirectionConfig(
@@ -264,6 +316,91 @@ def test_phase1_follow_taker_does_not_chase_above_entry_band_high(tmp_path) -> N
     assert submitted is True
     assert len(client.buy_calls) == 1
     assert client.buy_calls[0]["price"] == 0.63
+
+
+def test_phase1_follow_taker_partial_uses_confirmed_fill_price_and_size(tmp_path) -> None:
+    client = _DummyClient()
+    client.orderbook = OrderbookSnapshot(
+        token_id="yes-1",
+        bids=[OrderbookLevel(price=0.49, size=20.0)],
+        asks=[OrderbookLevel(price=0.54, size=20.0)],
+    )
+    client.next_buy_result = {
+        "exchange_order_id": "test-order-partial-entry",
+        "status": "MATCHED",
+        "filled_size": 5.51,
+        "average_fill_price": 0.49,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase1_shares=5.0,
+        min_bracket_shares=3.0,
+        entry_range_high=0.60,
+        phase1_max_chase_cents=0.0,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    event = _signal_event().model_copy(update={"momentum_price": 0.54})
+
+    submitted = asyncio.run(executor.on_signal(event))
+
+    assert submitted is True
+    pos = executor.active_positions()[0]
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert pos.p1_price == pytest.approx(0.54, abs=1e-6)
+    assert pos.p1_fill_price == pytest.approx(0.49, abs=1e-6)
+    assert pos.p1_shares == pytest.approx(5.51, abs=1e-6)
+    assert pos.p1_initial_shares == pytest.approx(5.51, abs=1e-6)
+
+
+def test_phase1_follow_taker_partial_falls_back_from_five_to_three_on_no_match(tmp_path) -> None:
+    client = _DummyClient()
+    client.orderbook = OrderbookSnapshot(
+        token_id="yes-1",
+        bids=[OrderbookLevel(price=0.53, size=20.0)],
+        asks=[OrderbookLevel(price=0.54, size=20.0)],
+    )
+    client.next_buy_errors = [
+        "Real live order placement failed: no orders found to match with FAK order",
+    ]
+    client.next_buy_results = [
+        {
+            "exchange_order_id": "test-order-fallback-3",
+            "status": "MATCHED",
+            "filled_size": 3.0,
+            "average_fill_price": 0.54,
+            "remaining_size": 0.0,
+        }
+    ]
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_liquidity_fallback_shares=3.0,
+        min_bracket_shares=3.0,
+        entry_range_high=0.59,
+        phase1_max_chase_cents=0.02,
+        phase1_follow_taker_retry_attempts=0,
+        phase1_follow_taker_retry_delay_seconds=0.0,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    event = _signal_event().model_copy(update={"momentum_price": 0.54})
+
+    submitted = asyncio.run(executor.on_signal(event))
+
+    assert submitted is True
+    assert len(client.buy_calls) == 2
+    assert client.buy_calls[0]["size"] == pytest.approx(5.0)
+    assert client.buy_calls[1]["size"] == pytest.approx(3.0)
+    pos = executor.active_positions()[0]
+    assert pos.p1_shares == pytest.approx(3.0)
+    assert pos.p1_initial_shares == pytest.approx(3.0)
 
 
 def test_phase1_follow_taker_lag_capture_can_lift_two_cents_but_stays_below_62(tmp_path) -> None:
@@ -367,6 +504,51 @@ def test_phase1_follow_taker_retries_once_after_fok_error_and_fills(tmp_path) ->
     assert positions[0].phase == BracketPhase.PHASE1_FILLED
 
 
+def test_restart_rebuilds_window_entry_count_and_blocks_same_window_reentry(tmp_path) -> None:
+    audit_path = tmp_path / "bracket_trades.jsonl"
+
+    client1 = _DummyClient()
+    cfg1 = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        max_entries_per_window=1,
+        bracket_audit_log_path=str(audit_path),
+    )
+    executor1 = BracketExecutor(cfg1, client1)
+
+    first_event = _signal_event()
+    submitted = asyncio.run(executor1.on_signal(first_event))
+
+    assert submitted is True
+    assert len(client1.buy_calls) == 1
+
+    client2 = _DummyClient()
+    cfg2 = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        max_entries_per_window=1,
+        bracket_audit_log_path=str(audit_path),
+    )
+    executor2 = BracketExecutor(cfg2, client2)
+
+    second_event = first_event.model_copy(
+        update={
+            "event_id": "evt-2",
+            "momentum_side": "NO",
+            "momentum_price": 0.54,
+            "opposite_price": 0.47,
+        }
+    )
+
+    submitted = asyncio.run(executor2.on_signal(second_event))
+
+    assert submitted is False
+    assert client2.buy_calls == []
+    assert executor2._window_entry_count["BTC_1700000000"] == 1
+
+
 def test_phase1_follow_taker_steps_down_to_min_block_after_fok_error(tmp_path) -> None:
     client = _DummyClient()
     client.next_buy_errors = [
@@ -436,7 +618,9 @@ def test_phase1_follow_taker_request_exception_fails_safe_without_blind_retry(tm
     assert submitted is False
     assert len(client.buy_calls) == 1
     assert client.refresh_live_order_session_calls == 1
-    assert sleep_calls == []
+    assert sleep_calls
+    assert all(delay == pytest.approx(1.0) for delay in sleep_calls)
+    assert 5.0 not in sleep_calls
     assert executor.active_positions() == []
 
 
@@ -571,6 +755,44 @@ def test_phase1_follow_taker_retries_after_thin_depth_if_best_ask_is_within_retr
     assert submitted is True
     assert len(client.buy_calls) == 1
     assert client.buy_calls[0]["price"] == 0.60
+
+
+def test_phase1_follow_taker_partial_retries_one_tick_higher_after_thin_depth(tmp_path) -> None:
+    client = _DummyClient()
+    client.orderbook = OrderbookSnapshot(
+        token_id="yes-1",
+        bids=[OrderbookLevel(price=0.53, size=20.0)],
+        asks=[OrderbookLevel(price=0.55, size=10.0)],
+    )
+    client.next_buy_errors = ["no orders found to match with FAK order"]
+    client.next_buy_result = {
+        "exchange_order_id": "test-order-partial-retry",
+        "status": "MATCHED",
+        "filled_size": 3.0,
+        "average_fill_price": 0.55,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase1_shares=3.0,
+        min_bracket_shares=3.0,
+        phase1_max_chase_cents=0.01,
+        phase1_follow_taker_retry_attempts=1,
+        phase1_follow_taker_retry_delay_seconds=0.0,
+        phase1_follow_taker_retry_to_strategy_cap=False,
+        entry_range_high=0.64,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    event = _signal_event().model_copy(update={"momentum_price": 0.54, "opposite_price": 0.47})
+
+    submitted = asyncio.run(executor.on_signal(event))
+
+    assert submitted is True
+    assert len(client.buy_calls) == 2
+    assert client.buy_calls[0]["price"] == 0.54
+    assert client.buy_calls[1]["price"] == 0.55
 
 
 def test_hard_exit_uses_fee_aware_realized_pnl(tmp_path, monkeypatch) -> None:
@@ -3000,6 +3222,29 @@ def test_entry_filter_disabled_passes_lag_signal(tmp_path) -> None:
     assert len(client.buy_calls) == 1
 
 
+def test_entry_filter_shadow_logs_reason_while_filter_is_disabled(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = _filter_cfg(
+        tmp_path,
+        entry_filter_enabled=False,
+        entry_filter_shadow_logging_enabled=True,
+    )
+    executor = BracketExecutor(cfg, client)
+
+    lag_signal = _signal_event()
+    result = asyncio.run(executor.on_signal(lag_signal))
+
+    assert result is True
+    assert len(client.buy_calls) == 1
+    audit_log = tmp_path / "bracket_trades.jsonl"
+    entries = [json.loads(l) for l in audit_log.read_text().splitlines() if l]
+    shadow = [e for e in entries if e.get("type") == "SIGNAL_FILTER_SHADOW"]
+    assert len(shadow) == 1
+    assert shadow[0]["would_skip"] is True
+    assert "LAG_MODEL" in shadow[0]["reason"]
+    assert shadow[0]["filter_enabled"] is False
+
+
 def test_entry_filter_skips_lag_model(tmp_path) -> None:
     """entry_filter_skip_lag_model=True must skip entry_model='lag' signals."""
     client = _DummyClient()
@@ -3335,6 +3580,120 @@ def test_phase2_peak_reversal_holds_proven_runner_when_opposite_is_expensive(tmp
     assert client.sell_calls == []
 
 
+def test_phase2_peak_reversal_safe_runner_requires_configured_pullback(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_enabled=True,
+        phase2_peak_reversal_mode=True,
+        phase2_peak_reversal_cents=0.03,
+        phase2_safe_peak_reversal_cents=0.01,
+        phase2_ideal_peak_reversal_cents=0.0225,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.0,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.safe_opposite_price = 0.34
+    pos.phase2_tightened = False
+    pos.peak_momentum_price = 0.61
+    pos.p2_last_attempt_ts = 0.0
+    pos.phase = BracketPhase.PHASE1_FILLED
+    pos.p1_sell_ready = False
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.605, no_ask=0.40, yes_bid=0.60, no_bid=0.39))
+    assert client.buy_calls == []
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.60, no_ask=0.40, yes_bid=0.59, no_bid=0.39))
+    assert len(client.buy_calls) == 1
+
+
+def test_phase2_peak_reversal_ideal_runner_requires_configured_pullback(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_enabled=True,
+        phase2_peak_reversal_mode=True,
+        phase2_peak_reversal_cents=0.03,
+        phase2_safe_peak_reversal_cents=0.01,
+        phase2_ideal_peak_reversal_cents=0.0225,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.0,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.safe_opposite_price = 0.34
+    pos.phase2_tightened = True
+    pos.peak_momentum_price = 0.72
+    pos.p2_last_attempt_ts = 0.0
+    pos.phase = BracketPhase.PHASE1_FILLED
+    pos.p1_sell_ready = False
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.70, no_ask=0.33, yes_bid=0.69, no_bid=0.32))
+    assert client.buy_calls == []
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.697, no_ask=0.33, yes_bid=0.687, no_bid=0.32))
+    assert len(client.buy_calls) == 1
+
+
+def test_btc_phase2_early_reversal_requires_pullback_threshold(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_enabled=True,
+        phase2_peak_reversal_mode=True,
+        phase2_peak_reversal_cents=0.03,
+        phase2_safe_peak_reversal_cents=0.01,
+        phase2_ideal_peak_reversal_cents=0.0225,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.0,
+        btc_phase2_reversal_enabled=True,
+        btc_phase2_consecutive_ticks=3,
+        btc_phase2_tick_min_move_pct=0.0001,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+    monkeypatch.setattr(executor, "_btc_consecutive_adverse_ticks", lambda *args, **kwargs: 3)
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.safe_opposite_price = 0.34
+    pos.phase2_tightened = False
+    pos.peak_momentum_price = 0.61
+    pos.p2_last_attempt_ts = 0.0
+    pos.phase = BracketPhase.PHASE1_FILLED
+    pos.p1_sell_ready = False
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.61, no_ask=0.40, yes_bid=0.60, no_bid=0.39))
+    assert client.buy_calls == []
+    assert pos.btc_phase2_reversal_fired is False
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.60, no_ask=0.40, yes_bid=0.59, no_bid=0.39))
+    assert len(client.buy_calls) == 1
+    assert pos.btc_phase2_reversal_fired is True
+
+
 def test_tick_arms_phase2_before_never_armed_exit_stack(tmp_path, monkeypatch) -> None:
     """
     A proven runner that only qualifies via the virtual peak-arm path must arm
@@ -3396,6 +3755,55 @@ def test_tick_arms_phase2_before_never_armed_exit_stack(tmp_path, monkeypatch) -
     entries = [json.loads(line) for line in (tmp_path / "bracket_trades.jsonl").read_text().splitlines() if line]
     assert any(e.get("type") == "PHASE2_SAFE_ARMED_VIRTUAL" for e in entries)
     assert not any(e.get("type") == "HARD_EXIT" and e.get("position_id") == pos.position_id for e in entries)
+
+
+def test_virtual_phase2_arm_not_blocked_at_equal_entry_cap(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=10.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_enabled=True,
+        phase2_peak_reversal_mode=True,
+        phase2_virtual_arm_from_peak_enabled=True,
+        phase2_virtual_arm_buffer_cents=0.02,
+        phase2_min_locked_profit_per_share=0.03,
+        phase2_max_entry_price=0.55,
+        target_y_price=0.33,
+        runner_profit_lock_enabled=True,
+        runner_profit_lock_min_favorable_cents=0.08,
+        runner_profit_lock_giveback_cents=0.04,
+        hard_exit_stop_price=0.50,
+        hard_exit_min_hold_seconds=0.0,
+        safe_arm_suspend_stop=True,
+        safe_arm_catastrophic_stop_price=0.0,
+        crossback_stop_buffer=0.08,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+    client.sell_calls.clear()
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
+    pos.p1_shares = 5.0
+    pos.window_close_ts = 2_000.0
+    pos.phase = BracketPhase.PHASE1_FILLED
+    pos.peak_momentum_price = 0.90
+    pos.safe_opposite_price = 0.0
+    pos.dipped_below_safe_price = False
+
+    asyncio.run(executor.tick("BTC", yes_ask=0.38, no_ask=0.87, yes_bid=0.13, no_bid=0.86))
+
+    assert pos.safe_opposite_price > 0.0
+
+    entries = [json.loads(line) for line in (tmp_path / "bracket_trades.jsonl").read_text().splitlines() if line]
+    assert any(e.get("type") == "PHASE2_SAFE_ARMED_VIRTUAL" for e in entries)
 
 
 def test_rescue_holds_proven_runner_when_opposite_is_expensive(tmp_path, monkeypatch) -> None:
@@ -3492,6 +3900,651 @@ def test_phase2_budget_blocks_negative_floor_attempt(tmp_path) -> None:
     assert pos.phase == BracketPhase.PHASE1_FILLED
     assert pos.p2_order_id == ""
     assert client.buy_calls == []
+
+
+def test_phase2_budget_allows_tiny_floor_miss_with_tolerance(tmp_path) -> None:
+    client = _DummyClient()
+    client.next_buy_result = {
+        "exchange_order_id": "test-order-2",
+        "status": "MATCHED",
+        "filled_size": 10.0,
+        "average_fill_price": 0.4129,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=10.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        bracket_budget_enabled=True,
+        phase2_budget_min_floor_per_share=0.03,
+        phase2_budget_floor_tolerance_per_share=0.0005,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    asyncio.run(executor._place_phase2(pos, y_price=0.4129, fok_ceiling=0.4129))
+
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["price"] == pytest.approx(0.4129)
+    assert pos.p2_order_id == "test-order-2"
+
+
+def test_phase2_follow_taker_partial_tracks_partial_fill(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+    client.next_buy_result = {
+        "exchange_order_id": "test-order-partial",
+        "status": "MATCHED",
+        "filled_size": 3.0,
+        "average_fill_price": 0.42,
+        "remaining_size": 2.0,
+    }
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    asyncio.run(executor._place_phase2(pos, y_price=0.42, fok_ceiling=0.42))
+
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["entry_style"] == "FOLLOW_TAKER_PARTIAL"
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert pos.p2_partial_filled_shares == pytest.approx(3.0)
+    assert pos.p2_partial_fill_price == pytest.approx(0.42)
+    assert pos.p2_last_attempt_ts == 0.0
+
+
+def test_phase2_follow_taker_partial_zero_fill_retries_bounded_ladder(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.04,
+        phase2_fok_retry_slippage=0.02,
+        bracket_budget_enabled=True,
+        phase2_budget_min_floor_per_share=-0.20,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+    client.next_buy_results = [
+        {
+            "exchange_order_id": "test-order-zero",
+            "status": "CANCELLED",
+            "filled_size": 0.0,
+            "average_fill_price": 0.0,
+            "remaining_size": 5.0,
+        },
+        {
+            "exchange_order_id": "test-order-retry-fill",
+            "status": "MATCHED",
+            "filled_size": 5.0,
+            "average_fill_price": 0.41,
+            "remaining_size": 0.0,
+        },
+    ]
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    asyncio.run(
+        executor._place_phase2(
+            pos,
+            y_price=0.33,
+            fok_ceiling=0.37,
+            budget_min_floor_override=-0.20,
+            attempt_context="TEST_ZERO_FILL_LADDER",
+        )
+    )
+
+    assert len(client.buy_calls) == 2
+    assert client.buy_calls[0]["price"] == pytest.approx(0.37)
+    assert client.buy_calls[1]["price"] == pytest.approx(0.39)
+    assert pos.phase == BracketPhase.BRACKET_COMPLETE
+    assert pos.p2_fill_price == pytest.approx(0.41)
+
+
+def test_phase2_uses_live_reversal_price_not_stale_safe_anchor(tmp_path) -> None:
+    client = _DummyClient()
+    client.next_buy_result = {
+        "exchange_order_id": "test-order-live-band",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.45,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.0,
+        bracket_budget_enabled=True,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.safe_opposite_price = 0.35
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    asyncio.run(
+        executor._place_phase2(
+            pos,
+            y_price=0.45,
+            fok_ceiling=0.50,
+            budget_min_floor_override=-0.02,
+            attempt_context="TEST_LIVE_BAND",
+        )
+    )
+
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["entry_style"] == "FOLLOW_TAKER_PARTIAL"
+    assert client.buy_calls[0]["price"] == pytest.approx(0.45)
+    assert pos.p2_fill_price == pytest.approx(0.45)
+
+
+def test_phase2_reversal_ladder_steps_from_profit_to_flat_for_safe_y(tmp_path) -> None:
+    client = _DummyClient()
+    client.next_buy_result = {
+        "exchange_order_id": "test-order-safe-ladder",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.41,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.01,
+        bracket_budget_enabled=True,
+        phase2_budget_min_floor_per_share=0.03,
+        phase2_reversal_budget_ladder_enabled=True,
+        phase2_reversal_flat_floor_per_share=0.0,
+        phase2_reversal_safe_loss_floor_per_share=-0.05,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.56
+    pos.safe_opposite_price = 0.4029
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    outcome = asyncio.run(
+        executor._place_phase2_reversal_ladder(
+            pos,
+            y_price=0.40,
+            fok_ceiling=0.47,
+            attempt_context="TEST_SAFE_REVERSAL",
+        )
+    )
+
+    assert outcome == "BRACKET_COMPLETE"
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["price"] == pytest.approx(0.41)
+    assert pos.p2_fill_price == pytest.approx(0.41)
+
+
+def test_phase2_reversal_ladder_uses_tighter_ideal_loss_floor(tmp_path) -> None:
+    client = _DummyClient()
+    client.next_buy_result = {
+        "exchange_order_id": "test-order-ideal-ladder",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.45,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.01,
+        bracket_budget_enabled=True,
+        phase2_budget_min_floor_per_share=0.03,
+        phase2_reversal_budget_ladder_enabled=True,
+        phase2_reversal_flat_floor_per_share=0.0,
+        phase2_reversal_safe_loss_floor_per_share=-0.05,
+        phase2_reversal_ideal_loss_floor_per_share=-0.03,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.56
+    pos.safe_opposite_price = 0.36
+    pos.phase2_tightened = True
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    outcome = asyncio.run(
+        executor._place_phase2_reversal_ladder(
+            pos,
+            y_price=0.44,
+            fok_ceiling=0.47,
+            attempt_context="TEST_IDEAL_REVERSAL",
+        )
+    )
+
+    assert outcome == "BRACKET_COMPLETE"
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["price"] == pytest.approx(0.45)
+    assert pos.p2_fill_price == pytest.approx(0.45)
+
+
+def test_phase2_rearms_after_missed_safe_attempt_then_later_ideal_extension(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_buy_result = {
+        "exchange_order_id": "test-order-phase2-rearm",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.34,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_enabled=True,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_peak_reversal_mode=True,
+        phase2_peak_reversal_cents=0.03,
+        phase2_fok_entry_buffer=0.01,
+        phase2_target_profit_per_share=0.08,
+        bracket_budget_enabled=True,
+        phase2_budget_min_floor_per_share=0.03,
+        phase2_reversal_budget_ladder_enabled=True,
+        phase2_reversal_flat_floor_per_share=0.0,
+        phase2_reversal_safe_loss_floor_per_share=-0.05,
+        phase2_reversal_ideal_loss_floor_per_share=-0.03,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+    client.sell_calls.clear()
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_100.0)
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.56
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+    pos.phase = BracketPhase.PHASE1_FILLED
+    pos.p1_shares = 5.0
+    pos.window_close_ts = 2_000.0
+    pos.safe_opposite_price = 0.4029
+    pos.phase2_tightened = False
+    pos.peak_momentum_price = 0.75
+    pos.p2_last_attempt_ts = 1_010.0
+    pos.p2_last_attempt_peak_momentum_price = 0.65
+    pos.p2_last_attempt_was_tightened = False
+
+    asyncio.run(executor._check_phase2(pos, yes_ask=0.72, no_ask=0.33, yes_bid=0.71, no_bid=0.32))
+
+    assert pos.phase == BracketPhase.BRACKET_COMPLETE
+    assert pos.phase2_tightened is True
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["price"] == pytest.approx(0.34)
+
+    entries = [json.loads(line) for line in (tmp_path / "bracket_trades.jsonl").read_text().splitlines() if line]
+    assert any(e.get("type") == "PHASE2_REARMED_LATER_RUNNER" for e in entries)
+
+
+def test_phase2_later_runner_rearm_only_happens_once(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        phase2_enabled=True,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+
+    pos = executor.active_positions()[0]
+    pos.phase = BracketPhase.PHASE1_FILLED
+    pos.safe_opposite_price = 0.40
+    pos.p2_last_attempt_ts = 1_000.0
+    pos.p2_last_attempt_peak_momentum_price = 0.65
+    pos.p2_last_attempt_was_tightened = False
+    pos.peak_momentum_price = 0.75
+    pos.phase2_tightened = True
+
+    executor._maybe_rearm_phase2_after_later_runner(pos)
+
+    assert pos.p2_later_runner_rearmed is True
+    assert pos.p2_later_runner_rearm_used is True
+
+    pos.p2_later_runner_rearmed = False
+    pos.p2_last_attempt_ts = 1_100.0
+    pos.p2_last_attempt_peak_momentum_price = 0.75
+    pos.p2_last_attempt_was_tightened = True
+    pos.peak_momentum_price = 0.85
+
+    executor._maybe_rearm_phase2_after_later_runner(pos)
+
+    assert pos.p2_later_runner_rearmed is False
+
+
+def test_phase0_early_hedge_uses_live_partial_taker_buy(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_buy_result = {
+        "exchange_order_id": "test-phase0-hedge-buy",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.50,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        bracket_budget_enabled=True,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.0,
+        phase0_early_hedge_enabled=True,
+        phase0_early_hedge_buffer_cents=0.06,
+        phase0_early_hedge_min_floor_per_share=-0.10,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_010.0)
+    asyncio.run(
+        executor._check_phase0_early_hedge(
+            pos,
+            yes_ask=0.49,
+            no_ask=0.50,
+            yes_bid=0.48,
+            no_bid=0.49,
+        )
+    )
+
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["entry_style"] == "FOLLOW_TAKER_PARTIAL"
+    assert client.buy_calls[0]["price"] == pytest.approx(0.50)
+    assert pos.reversal_action == "FAK_BUY_OPPOSITE"
+    assert pos.reversal_momentum_price == pytest.approx(0.49)
+    assert pos.phase == BracketPhase.BRACKET_COMPLETE
+
+
+def test_phase0_early_hedge_zero_fill_retries_bounded_ladder(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        bracket_budget_enabled=True,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.0,
+        phase2_fok_retry_slippage=0.02,
+        phase0_early_hedge_enabled=True,
+        phase0_early_hedge_buffer_cents=0.06,
+        phase0_early_hedge_min_floor_per_share=-0.10,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+    client.next_buy_results = [
+        {
+            "exchange_order_id": "test-phase0-zero",
+            "status": "CANCELLED",
+            "filled_size": 0.0,
+            "average_fill_price": 0.0,
+            "remaining_size": 5.0,
+        },
+        {
+            "exchange_order_id": "test-phase0-fill",
+            "status": "MATCHED",
+            "filled_size": 5.0,
+            "average_fill_price": 0.52,
+            "remaining_size": 0.0,
+        },
+    ]
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_010.0)
+    asyncio.run(
+        executor._check_phase0_early_hedge(
+            pos,
+            yes_ask=0.49,
+            no_ask=0.50,
+            yes_bid=0.48,
+            no_bid=0.49,
+        )
+    )
+
+    assert len(client.buy_calls) == 2
+    assert client.buy_calls[0]["price"] == pytest.approx(0.50)
+    assert client.buy_calls[1]["price"] == pytest.approx(0.52)
+    assert pos.phase == BracketPhase.BRACKET_COMPLETE
+
+
+def test_phase0_early_hedge_escalates_from_normal_to_disaster_budget(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_buy_result = {
+        "exchange_order_id": "test-phase0-disaster-fill",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.54,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        bracket_budget_enabled=True,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.0,
+        phase2_budget_floor_tolerance_per_share=0.0005,
+        phase0_early_hedge_enabled=True,
+        phase0_early_hedge_buffer_cents=0.06,
+        phase0_early_hedge_min_floor_per_share=-0.10,
+        rescue_catastrophe_budget_min_floor_per_share=-0.15,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_010.0)
+    asyncio.run(
+        executor._check_phase0_early_hedge(
+            pos,
+            yes_ask=0.47,
+            no_ask=0.54,
+            yes_bid=0.46,
+            no_bid=0.53,
+        )
+    )
+
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["price"] == pytest.approx(0.54)
+    assert pos.phase == BracketPhase.BRACKET_COMPLETE
+
+
+def test_phase0_early_hedge_fak_no_match_exception_retries_next_price(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        bracket_budget_enabled=True,
+        phase2_entry_style="FOLLOW_TAKER_PARTIAL",
+        phase2_fok_entry_buffer=0.0,
+        phase2_fok_retry_slippage=0.02,
+        phase0_early_hedge_enabled=True,
+        phase0_early_hedge_buffer_cents=0.06,
+        phase0_early_hedge_min_floor_per_share=-0.10,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    client.buy_calls.clear()
+    client.next_buy_errors = ["no orders found to match with FAK order"]
+    client.next_buy_result = {
+        "exchange_order_id": "test-phase0-fak-retry-fill",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.52,
+        "remaining_size": 0.0,
+    }
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+    pos.phase = BracketPhase.PHASE1_FILLED
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_010.0)
+    asyncio.run(
+        executor._check_phase0_early_hedge(
+            pos,
+            yes_ask=0.49,
+            no_ask=0.50,
+            yes_bid=0.48,
+            no_bid=0.49,
+        )
+    )
+
+    assert len(client.buy_calls) == 2
+    assert client.buy_calls[0]["price"] == pytest.approx(0.50)
+    assert client.buy_calls[1]["price"] == pytest.approx(0.52)
+    assert pos.phase == BracketPhase.BRACKET_COMPLETE
+
+
+def test_window_summary_carries_phase_reach_and_reversal_markers(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+
+    pos = executor.active_positions()[0]
+    pos.phase = BracketPhase.PHASE1_FILLED
+    pos.p1_fill_price = 0.55
+    pos.phase1_reached_momentum_price = 0.61
+    pos.phase2_reached_momentum_price = 0.69
+    pos.peak_momentum_price = 0.72
+    pos.reversal_peak_momentum_price = 0.72
+    pos.reversal_momentum_price = 0.67
+    pos.reversal_action = "FAK_BUY_OPPOSITE"
+    pos.reversal_action_attempt_price = 0.42
+    pos.reversal_action_fill_price = 0.41
+
+    executor._store_window_summary(pos)
+    summary = executor.take_window_summary(pos.window_ts, "BTC")
+
+    assert summary is not None
+    assert summary["phase1_reached_momentum_price"] == pytest.approx(0.61)
+    assert summary["phase2_reached_momentum_price"] == pytest.approx(0.69)
+    assert summary["reversal_peak_momentum_price"] == pytest.approx(0.72)
+    assert summary["reversal_momentum_price"] == pytest.approx(0.67)
+    assert summary["reversal_action"] == "FAK_BUY_OPPOSITE"
+    assert summary["reversal_action_attempt_price"] == pytest.approx(0.42)
+    assert summary["reversal_action_fill_price"] == pytest.approx(0.41)
 
 
 def test_rescue_budget_blocks_ugly_pre_sell_buy(tmp_path, monkeypatch) -> None:
@@ -3809,6 +4862,7 @@ def test_rescue_emergency_buy_pre_sell_ready_uses_wider_cap(tmp_path) -> None:
     assert client.buy_calls[-1]["token_id"] == "no-1"
     assert client.buy_calls[-1]["price"] == pytest.approx(0.65)
     assert client.buy_calls[-1]["size"] == pytest.approx(5.0)
+    assert client.buy_calls[-1]["entry_style"] == "FOLLOW_TAKER_PARTIAL"
 
 
 def test_rescue_proven_runner_uses_strict_cap_even_before_sell_ready(tmp_path) -> None:
@@ -3902,6 +4956,7 @@ def test_rescue_grace_prefers_emergency_buy_over_dead_book_sell(tmp_path, monkey
     assert client.buy_calls[-1]["token_id"] == "no-1"
     assert client.buy_calls[-1]["price"] == pytest.approx(0.65)
     assert pos.phase == BracketPhase.BRACKET_COMPLETE
+    assert client.buy_calls[-1]["entry_style"] == "FOLLOW_TAKER_PARTIAL"
 
 
 def test_rescue_grace_hold_latches_and_blocks_post_grace_forced_sell(tmp_path, monkeypatch) -> None:
@@ -4060,6 +5115,107 @@ def test_rescue_catastrophe_cap_buys_late_in_locked_window(tmp_path, monkeypatch
     assert client.buy_calls[-1]["size"] == pytest.approx(5.0)
 
 
+def test_rescue_pre_sell_catastrophe_override_hedges_when_it_beats_washout(tmp_path) -> None:
+    client = _DummyClient()
+    client.next_buy_result = {
+        "exchange_order_id": "test-rescue-washout-override",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.73,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        rescue_trigger_drop_cents=0.20,
+        rescue_max_no_price=0.35,
+        rescue_emergency_pre_sell_cap=0.01,
+        rescue_pre_sell_catastrophe_cap=0.01,
+        bracket_budget_enabled=True,
+        rescue_budget_min_floor_per_share=-0.08,
+        rescue_emergency_budget_min_floor_per_share=-0.10,
+        rescue_catastrophe_budget_min_floor_per_share=-0.15,
+        rescue_pre_sell_catastrophe_max_loss_per_share=0.25,
+        rescue_pre_sell_catastrophe_min_improvement_per_share=0.10,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.48
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+    pos.rescue_triggered = True
+    pos.rescue_threshold_hit_at = 1_000.0
+    pos.rescue_triggered_at = 1_001.0
+
+    asyncio.run(executor._check_rescue_bracket(
+        pos,
+        yes_ask=0.28,
+        no_ask=0.73,
+        yes_bid=0.27,
+        no_bid=0.72,
+    ))
+
+    assert pos.phase == BracketPhase.BRACKET_COMPLETE
+    assert len(client.buy_calls) == 2
+    assert client.buy_calls[-1]["token_id"] == "no-1"
+    assert client.buy_calls[-1]["entry_style"] == "FOLLOW_TAKER_PARTIAL"
+    assert client.buy_calls[-1]["price"] == pytest.approx(0.76)
+
+
+def test_rescue_pre_sell_catastrophe_override_still_blocks_hopeless_washout(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        rescue_trigger_drop_cents=0.20,
+        rescue_max_no_price=0.35,
+        rescue_emergency_pre_sell_cap=0.01,
+        rescue_pre_sell_catastrophe_cap=0.01,
+        bracket_budget_enabled=True,
+        rescue_budget_min_floor_per_share=-0.08,
+        rescue_emergency_budget_min_floor_per_share=-0.10,
+        rescue_catastrophe_budget_min_floor_per_share=-0.15,
+        rescue_pre_sell_catastrophe_max_loss_per_share=0.25,
+        rescue_pre_sell_catastrophe_min_improvement_per_share=0.10,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.48
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+    pos.rescue_triggered = True
+    pos.rescue_threshold_hit_at = 1_000.0
+    pos.rescue_triggered_at = 1_001.0
+
+    asyncio.run(executor._check_rescue_bracket(
+        pos,
+        yes_ask=0.28,
+        no_ask=0.97,
+        yes_bid=0.27,
+        no_bid=0.96,
+    ))
+
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert len(client.buy_calls) == 1
+    assert client.sell_calls == []
+
+
 def test_rescue_dead_book_hold_stops_sell_spiral_after_max_attempts(tmp_path, monkeypatch) -> None:
     client = _DummyClient()
     cfg = CryptoDirectionConfig(
@@ -4164,6 +5320,121 @@ def test_rescue_buy_ambiguous_exception_reconciles_without_duplicate_retry(tmp_p
     assert len(client.buy_calls) == 1
     assert client.buy_calls[0]["client_order_id"] == f"{pos.position_id}-rescue-buy-0"
     assert pos.rescue_buy_pending_client_order_id == ""
+
+
+def test_rescue_buy_partial_tracks_partial_fill(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        rescue_trigger_drop_cents=0.20,
+        rescue_max_no_price=0.35,
+        rescue_emergency_pre_sell_cap=0.65,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    pos = executor.active_positions()[0]
+    client.buy_calls.clear()
+    client.next_buy_result = {
+        "exchange_order_id": "test-rescue-partial",
+        "status": "MATCHED",
+        "filled_size": 3.0,
+        "average_fill_price": 0.60,
+        "remaining_size": 2.0,
+    }
+
+    pos.p1_fill_price = 0.55
+    pos.p1_sell_ready = False
+    pos.rescue_triggered = True
+    pos.rescue_threshold_hit_at = 1000.0
+    pos.rescue_triggered_at = 1001.0
+    pos.btc_rescue_early_fired = True
+    pos.btc_rescue_opp_ask_snapshot = 0.60
+
+    asyncio.run(
+        executor._check_rescue_bracket(
+            pos,
+            yes_ask=0.30,
+            no_ask=0.60,
+            yes_bid=0.29,
+            no_bid=0.59,
+        )
+    )
+
+    assert len(client.buy_calls) == 1
+    assert client.buy_calls[0]["entry_style"] == "FOLLOW_TAKER_PARTIAL"
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+    assert pos.rescue_filled_shares == pytest.approx(3.0)
+    assert pos.rescue_weighted_cost == pytest.approx(1.8)
+
+
+def test_rescue_buy_zero_fill_retries_bounded_ladder(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        rescue_trigger_drop_cents=0.20,
+        rescue_max_no_price=0.35,
+        rescue_emergency_pre_sell_cap=0.65,
+        phase2_fok_retry_slippage=0.02,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    pos = executor.active_positions()[0]
+    client.buy_calls.clear()
+    client.next_buy_results = [
+        {
+            "exchange_order_id": "test-rescue-zero",
+            "status": "CANCELLED",
+            "filled_size": 0.0,
+            "average_fill_price": 0.0,
+            "remaining_size": 5.0,
+        },
+        {
+            "exchange_order_id": "test-rescue-fill",
+            "status": "MATCHED",
+            "filled_size": 5.0,
+            "average_fill_price": 0.64,
+            "remaining_size": 0.0,
+        },
+    ]
+
+    pos.p1_fill_price = 0.55
+    pos.p1_sell_ready = False
+    pos.rescue_triggered = True
+    pos.rescue_threshold_hit_at = 1000.0
+    pos.rescue_triggered_at = 1001.0
+    pos.btc_rescue_early_fired = True
+    pos.btc_rescue_opp_ask_snapshot = 0.60
+
+    asyncio.run(
+        executor._check_rescue_bracket(
+            pos,
+            yes_ask=0.30,
+            no_ask=0.60,
+            yes_bid=0.29,
+            no_bid=0.59,
+        )
+    )
+
+    assert len(client.buy_calls) == 2
+    assert client.buy_calls[0]["price"] == pytest.approx(0.63)
+    assert client.buy_calls[1]["price"] == pytest.approx(0.65)
+    assert pos.phase == BracketPhase.BRACKET_COMPLETE
+    assert pos.rescue_filled_shares == pytest.approx(5.0)
+    assert pos.rescue_weighted_cost == pytest.approx(3.2)
 
 
 def test_rescue_buy_pending_blocks_repeat_submission_until_reconciled(tmp_path, monkeypatch) -> None:
@@ -4432,3 +5703,904 @@ def test_bracket_settlement_handles_post_bracket_trimmed_leg(tmp_path) -> None:
     no_cost = 0.65 * (1.0 + _tf(0.65))
     expected = round(-0.4839 + 5.0 * (1.0 - no_cost) + 4.0 * (-yes_cost), 4)
     assert summary["actual_pnl_usd"] == pytest.approx(expected, abs=1e-4)
+
+
+# ── SAFE_Y_EMERGENCY_RESCUE tests ─────────────────────────────────────────────
+
+def _make_safe_y_armed_pos(executor: BracketExecutor, entry: float = 0.54) -> BracketPosition:
+    """Return a PHASE1_FILLED position where safe_y has already been reached."""
+    asyncio.run(executor.on_signal(_signal_event()))
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = entry
+    pos.p1_price = entry
+    pos.p1_sell_ready = False                   # sells still locked
+    pos.safe_opposite_price = 0.37              # safe_y reached (YES was at 0.63)
+    pos.peak_momentum_price = 0.63              # peak at safe_y moment
+    return pos
+
+
+def test_safe_y_emergency_rescue_does_not_fire_when_flag_off(tmp_path) -> None:
+    """Flag off (default) → no buy ever placed regardless of collapse depth."""
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        safe_y_emergency_rescue_enabled=False,   # explicitly off
+        safe_y_emergency_collapse_cents=0.12,
+        safe_y_emergency_max_loss_per_share=0.20,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    pos = _make_safe_y_armed_pos(executor, entry=0.54)
+
+    # Collapse 20c from peak — well above the 12c threshold
+    asyncio.run(executor._check_safe_y_emergency_rescue(
+        pos, yes_ask=0.43, no_ask=0.57, yes_bid=0.42, no_bid=0.56
+    ))
+
+    assert len(client.buy_calls) == 1, "only the original Phase 1 buy should exist"
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+
+
+def test_safe_y_emergency_rescue_fires_on_violent_collapse_while_sells_locked(tmp_path) -> None:
+    """Flag on + collapse ≥ 12c + sells locked + budget passes → buys opposite."""
+    client = _DummyClient()
+    # Configure buy to return a fill immediately
+    client.next_buy_result = {
+        "exchange_order_id": "emerg-1",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.57,
+        "remaining_size": 0.0,
+    }
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        safe_y_emergency_rescue_enabled=True,
+        safe_y_emergency_collapse_cents=0.12,
+        safe_y_emergency_max_loss_per_share=0.20,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    pos = _make_safe_y_armed_pos(executor, entry=0.54)
+
+    # YES at 0.50 = 13c collapse from peak 0.63 → triggers (≥ 0.12)
+    # NO at 0.50: budget ceiling = (1.0 - 0.54) + 0.20 = 0.66 → 0.50 ≤ 0.66 → passes
+    asyncio.run(executor._check_safe_y_emergency_rescue(
+        pos, yes_ask=0.50, no_ask=0.50, yes_bid=0.49, no_bid=0.49
+    ))
+
+    # A buy for the opposite side (NO) must have been placed
+    assert len(client.buy_calls) >= 2, "emergency rescue buy must fire"
+    emergency_buy = client.buy_calls[-1]
+    assert emergency_buy["token_id"] == "no-1"
+
+    # Audit log must contain a SAFE_Y_EMERGENCY_RESCUE entry
+    audit_path = tmp_path / "bracket_trades.jsonl"
+    lines = [json.loads(l) for l in audit_path.read_text().splitlines() if l.strip()]
+    emergency_entries = [l for l in lines if l.get("type") == "SAFE_Y_EMERGENCY_RESCUE"]
+    assert len(emergency_entries) == 1, "must emit exactly one SAFE_Y_EMERGENCY_RESCUE audit entry"
+    entry = emergency_entries[0]
+    assert entry["safe_opposite_price"] == pytest.approx(0.37)
+    assert entry["collapse_cents"] == pytest.approx(0.13, abs=0.01)
+
+
+def test_safe_y_emergency_rescue_does_not_fire_when_sells_unlocked(tmp_path) -> None:
+    """Gate expires once p1_sell_ready=True — no emergency buy even if collapse is severe."""
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        safe_y_emergency_rescue_enabled=True,
+        safe_y_emergency_collapse_cents=0.12,
+        safe_y_emergency_max_loss_per_share=0.20,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    pos = _make_safe_y_armed_pos(executor, entry=0.54)
+    pos.p1_sell_ready = True   # sells now available — gate must self-expire
+
+    asyncio.run(executor._check_safe_y_emergency_rescue(
+        pos, yes_ask=0.40, no_ask=0.60, yes_bid=0.39, no_bid=0.59
+    ))
+
+    assert len(client.buy_calls) == 1, "no emergency buy when sells are unlocked"
+
+
+def test_safe_y_emergency_rescue_does_not_fire_when_collapse_insufficient(tmp_path) -> None:
+    """Collapse below 12c threshold → must not fire."""
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        safe_y_emergency_rescue_enabled=True,
+        safe_y_emergency_collapse_cents=0.12,
+        safe_y_emergency_max_loss_per_share=0.20,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    pos = _make_safe_y_armed_pos(executor, entry=0.54)
+
+    # Peak 0.63, YES now 0.55 → collapse = 0.08c < 0.12 threshold
+    asyncio.run(executor._check_safe_y_emergency_rescue(
+        pos, yes_ask=0.55, no_ask=0.45, yes_bid=0.54, no_bid=0.44
+    ))
+
+    assert len(client.buy_calls) == 1, "no emergency buy when collapse is only 8c"
+
+
+def test_safe_y_emergency_rescue_does_not_fire_when_safe_y_not_reached(tmp_path) -> None:
+    """safe_opposite_price == 0 (Phase 0 still active) → must not fire."""
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        safe_y_emergency_rescue_enabled=True,
+        safe_y_emergency_collapse_cents=0.12,
+        safe_y_emergency_max_loss_per_share=0.20,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.54
+    pos.p1_sell_ready = False
+    pos.safe_opposite_price = 0.0           # safe_y NOT reached
+    pos.peak_momentum_price = 0.63
+
+    asyncio.run(executor._check_safe_y_emergency_rescue(
+        pos, yes_ask=0.50, no_ask=0.50, yes_bid=0.49, no_bid=0.49
+    ))
+
+    assert len(client.buy_calls) == 1, "no emergency buy when safe_y not yet reached"
+
+
+def test_safe_y_emergency_rescue_does_not_fire_when_budget_exceeded(tmp_path) -> None:
+    """Opposite too expensive (bracket > entry + max_loss) → must not fire."""
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        safe_y_emergency_rescue_enabled=True,
+        safe_y_emergency_collapse_cents=0.12,
+        safe_y_emergency_max_loss_per_share=0.20,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    pos = _make_safe_y_armed_pos(executor, entry=0.54)
+
+    # Budget ceiling = (1.0 - 0.54) + 0.20 = 0.66
+    # NO ask = 0.70 → exceeds ceiling → must not fire
+    asyncio.run(executor._check_safe_y_emergency_rescue(
+        pos, yes_ask=0.30, no_ask=0.70, yes_bid=0.29, no_bid=0.69
+    ))
+
+    assert len(client.buy_calls) == 1, "no emergency buy when opposite exceeds budget ceiling"
+
+
+# ── Runner profile hard-exit behavioral tests ─────────────────────────────────
+
+def test_runner_profile_does_not_fire_final_30s_loss(tmp_path, monkeypatch) -> None:
+    """
+    Runner profile sets hard_exit_final_seconds=0.
+    Even in the final window seconds with mark < entry, FINAL_30S_LOSS must NOT fire.
+    The position should stay PHASE1_FILLED and settle naturally.
+    """
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        hard_exit_stop_price=0.45,
+        hard_exit_final_seconds=0,          # runner profile value — disables FINAL_30S_LOSS
+        hard_exit_min_sell_price=0.10,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.54
+    pos.p1_price = 0.54
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
+    # Final 25 seconds of the window, mark below entry but above hard stop
+    pos.window_close_ts = 1_025.0
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_000.5)
+
+    asyncio.run(executor._check_hard_exit(
+        pos, yes_ask=0.52, no_ask=0.48, yes_bid=0.51, no_bid=0.47
+    ))
+
+    # Position must still be alive — no FINAL_30S_LOSS with hard_exit_final_seconds=0
+    assert pos.phase == BracketPhase.PHASE1_FILLED, \
+        "runner profile must not fire FINAL_30S_LOSS when hard_exit_final_seconds=0"
+    assert not pos.hard_exit_reason, \
+        f"expected no hard exit reason, got {pos.hard_exit_reason!r}"
+
+
+def test_runner_profile_proven_runner_gate_delays_hard_exit(tmp_path, monkeypatch) -> None:
+    """
+    proven_runner_hard_exit_enabled=True is inherited (KEPT ON by design).
+    When a proven runner dips below the hard-stop floor, the exit should be
+    deferred for confirm_seconds rather than firing immediately.
+    This is PROTECTIVE: a momentary dip on a proven winner should not dump it.
+    """
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        hard_exit_stop_price=0.45,
+        hard_exit_final_seconds=0,               # runner profile: FINAL_30S_LOSS disabled
+        proven_runner_hard_exit_enabled=True,    # inherited from 5m — keep on
+        proven_runner_hard_exit_confirm_seconds=8.0,
+        proven_runner_hard_exit_catastrophic_stop=0.40,
+        hard_exit_min_sell_price=0.10,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.54
+    pos.p1_price = 0.54
+    pos.p1_filled_at = 900.0
+    pos.p1_sell_ready = True
+    pos.safe_opposite_price = 0.37          # proven: safe_y was reached
+    pos.peak_momentum_price = 0.64
+    pos.window_close_ts = 1_300.0           # plenty of time remaining
+    # Mark just below hard stop (0.45) but above catastrophic floor (0.40)
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_000.0)
+
+    asyncio.run(executor._check_hard_exit(
+        pos, yes_ask=0.44, no_ask=0.56, yes_bid=0.43, no_bid=0.55
+    ))
+
+    # First breach: confirmation timer started, position NOT yet exited
+    assert pos.phase == BracketPhase.PHASE1_FILLED, \
+        "proven runner must not exit immediately — confirmation window required"
+    assert pos.proven_runner_hard_exit_breach_at == pytest.approx(1_000.0)
+
+    # Still within confirm window (4s elapsed of 8s required)
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_004.0)
+    asyncio.run(executor._check_hard_exit(
+        pos, yes_ask=0.44, no_ask=0.56, yes_bid=0.43, no_bid=0.55
+    ))
+    assert pos.phase == BracketPhase.PHASE1_FILLED, \
+        "proven runner must still be deferred within confirm window"
+
+    # Catastrophic break (below 0.40) must fire immediately despite confirmation
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_005.0)
+    asyncio.run(executor._check_hard_exit(
+        pos, yes_ask=0.38, no_ask=0.62, yes_bid=0.37, no_bid=0.61
+    ))
+    assert pos.phase == BracketPhase.HARD_EXITED, \
+        "catastrophic stop at 0.40 must fire immediately regardless of confirm window"
+
+# ── Runner proof-line state machine tests ─────────────────────────────────────
+
+def _runner_cfg(tmp_path, **overrides):
+    """Minimal runner config with proof-line state machine enabled."""
+    defaults = dict(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        hard_exit_stop_price=0.50,
+        runner_proof_threshold_cents=0.05,
+        runner_peak_giveback_cents=0.0,
+        runner_pre_proof_defense_cents=0.05,
+        runner_stop_loss_cents=0.15,
+        runner_stop_loss_grace_seconds=5.0,
+        runner_stop_loss_resting_enabled=True,
+        runner_stop_loss_resting_arm_cents=0.05,
+        runner_stop_loss_resting_recovery_cents=0.07,
+        runner_stop_loss_resting_max_wait_seconds=1.5,
+        runner_catastrophic_giveback_enabled=True,
+        runner_catastrophic_min_favorable_cents=0.12,
+        runner_catastrophic_giveback_cents=0.10,
+        runner_catastrophic_proof_buffer_cents=0.0,
+        runner_phase2_markers_enabled=False,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    defaults.update(overrides)
+    return CryptoDirectionConfig(**defaults)
+
+
+def _runner_pos(executor, *, entry=0.55, sell_ready=True):
+    """Return a PHASE1_FILLED position ready for runner state machine testing."""
+    asyncio.run(executor.on_signal(_signal_event()))
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = entry
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = sell_ready
+    pos.window_close_ts = 2_000.0
+    pos.p2_token_id = "no-token-1"
+    return pos
+
+
+def test_runner_pre_proof_defense_fires_when_sells_unlocked(tmp_path, monkeypatch) -> None:
+    """Pre-proof dynamic stop: mark drops to entry-0.15 after grace → HARD_EXITED."""
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_006.0)
+    # mark = 0.399 ≤ entry(0.55) - 0.15 = 0.40 → dynamic stop fires after 5s grace
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.399, no_bid=0.601, yes_ask=0.402, no_ask=0.603
+    ))
+
+    assert pos.runner_sos_triggered, "runner_sos_triggered must be set"
+    assert not pos.runner_proved, "trade must not be proved before reaching proof line"
+    # With sells ready, SOS routes to hard exit
+    assert pos.phase == BracketPhase.HARD_EXITED or pos.hard_exit_reason, \
+        "pre-proof SOS with sells unlocked must trigger hard exit"
+
+
+def test_runner_small_fallback_position_skips_resting_stop_path(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = _runner_cfg(
+        tmp_path,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_liquidity_fallback_shares=3.0,
+        min_bracket_shares=3.0,
+        runner_stop_loss_resting_min_shares=5.0,
+    )
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    pos.p1_initial_shares = 3.0
+    pos.p1_shares = 3.0
+    client.buy_calls.clear()
+    client.sell_calls.clear()
+    client.next_sell_result = {
+        "exchange_order_id": "test-sell-fallback-3",
+        "status": "MATCHED",
+        "filled_size": 3.0,
+        "average_fill_price": 0.40,
+        "remaining_size": 0.0,
+    }
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_006.0)
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.399, no_bid=0.601, yes_ask=0.402, no_ask=0.603
+    ))
+
+    assert pos.stop_loss_resting_order_id == ""
+    assert all(call["entry_style"] != "GTC" for call in client.sell_calls)
+    assert client.sell_calls, "3-share fallback positions should still exit via synthetic sell path"
+
+
+def test_runner_pre_proof_defense_attempts_sell_even_when_sells_locked(tmp_path, monkeypatch) -> None:
+    """Pre-proof dynamic stop: sells locked still means sell-first, never bracket."""
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=False)
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_006.0)
+    # mark = 0.399 → dynamic stop fires; runner always attempts sell, never brackets
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.399, no_bid=0.601, yes_ask=0.402, no_ask=0.603
+    ))
+
+    # Sell should be attempted — DummyClient returns MATCHED so it completes
+    assert client.sell_calls, "runner SOS must attempt sell regardless of p1_sell_ready flag"
+    assert not client.buy_calls, "runner must never bracket — no buy calls allowed"
+    assert not pos.settlement_hedge_triggered, "runner must never trigger settlement hedge"
+    # After confirmed sell fill, runner_sos_triggered is set
+    assert pos.runner_sos_triggered, "runner_sos_triggered must be set after confirmed sell"
+
+
+def test_runner_proved_pullback_does_not_trigger_exit(tmp_path, monkeypatch) -> None:
+    """Proved runner should not exit just because it pulled back below the proof line."""
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+
+    # First tick: mark at 0.61 → above proof line (0.55 + 0.05 = 0.60) → proved
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.61, no_bid=0.39, yes_ask=0.62, no_ask=0.40
+    ))
+    assert pos.runner_proved, "mark 0.61 >= proof line 0.60 must mark trade as proved"
+    assert not pos.runner_sos_triggered, "no SOS yet — mark is above proof line"
+
+    # Second tick: mark drops below proof line, but runner should keep holding
+    # until it becomes an actual loser or hits the hard backstop.
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.59, no_bid=0.41, yes_ask=0.60, no_ask=0.42
+    ))
+    assert not pos.runner_sos_triggered, "proof-line pullback must not fire SOS for the runner"
+
+
+def test_runner_peak_giveback_is_ignored_for_runner(tmp_path, monkeypatch) -> None:
+    """A proved runner should ignore peak giveback and only exit on real loss-side SOS."""
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.56, sell_ready=True)
+    pos.runner_proved = True
+    pos.runner_proof_price = 0.61
+    pos.peak_momentum_price = 0.70
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+
+    # Even with a large peak in hand, the runner should not sell a profitable
+    # pullback just because it gave back from the peak.
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.66, no_bid=0.34, yes_ask=0.67, no_ask=0.35
+    ))
+    assert not pos.runner_sos_triggered, "peak giveback must not trigger an exit for the runner"
+
+
+def test_runner_catastrophic_giveback_fires_only_after_large_round_trip(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    pos.runner_proved = True
+    pos.runner_proof_price = 0.60
+    pos.peak_momentum_price = 0.72
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.60, no_bid=0.40, yes_ask=0.61, no_ask=0.41
+    ))
+
+    assert pos.runner_sos_triggered, "catastrophic giveback should fire once a large winner fully round-trips to proof"
+    assert pos.runner_sos_reason == "CATASTROPHIC_GIVEBACK_SOS"
+
+
+def test_runner_catastrophic_giveback_does_not_clip_normal_runner(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    pos.runner_proved = True
+    pos.runner_proof_price = 0.60
+    pos.peak_momentum_price = 0.66
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.60, no_bid=0.40, yes_ask=0.61, no_ask=0.41
+    ))
+
+    assert not pos.runner_sos_triggered, "ordinary proof-area pullbacks must still be ignored by the runner"
+
+
+def test_sweep_book_sell_retries_with_reported_balance(tmp_path) -> None:
+    client = _DummyClient()
+    client.next_sell_errors = [
+        "Real live order placement failed: signature_type=1:py_clob_client.exceptions.PolyApiException:"
+        "PolyApiException[status_code=400, error_message={'error': 'not enough balance / allowance: "
+        "the balance is not enough -> balance: 3100000, order amount: 3150000'}]"
+    ]
+    client.next_sell_result = {
+        "exchange_order_id": "test-sell-balance-adjust",
+        "status": "MATCHED",
+        "filled_size": 3.1,
+        "average_fill_price": 0.58,
+        "remaining_size": 0.0,
+    }
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+
+    filled, fill_price, remaining = asyncio.run(
+        executor._sweep_book_sell(
+            token_id="yes-1",
+            shares=3.15,
+            position_id="balance-adjust-test",
+            asset="BTC",
+            client_order_id_prefix="balance-adjust-test",
+            dust_shares=0.01,
+            fallback_floor=0.40,
+        )
+    )
+
+    assert filled == pytest.approx(3.1, abs=1e-6)
+    assert fill_price == pytest.approx(0.58, abs=1e-6)
+    assert remaining == pytest.approx(0.0, abs=1e-6)
+    assert len(client.sell_calls) == 2
+    assert client.sell_calls[0]["size"] == pytest.approx(3.15, abs=1e-6)
+    assert client.sell_calls[1]["size"] == pytest.approx(3.1, abs=1e-6)
+
+
+def test_runner_dynamic_stop_sos_fires_regardless_of_proof(tmp_path, monkeypatch) -> None:
+    """Dynamic stop at entry-0.15 fires even when runner is proved."""
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    # Force proved state
+    pos.runner_proved = True
+    pos.runner_proof_price = 0.60
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_006.0)
+    # mark exactly at dynamic stop 0.40 → DYNAMIC_STOP_SOS
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.40, no_bid=0.60, yes_ask=0.41, no_ask=0.61
+    ))
+    assert pos.runner_sos_triggered, "dynamic stop at entry-0.15 must fire SOS on proved runner"
+
+
+def test_runner_arms_resting_stop_sell_near_dynamic_stop(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_sell_result = {
+        "exchange_order_id": "test-sell-runner-resting",
+        "status": "LIVE",
+        "filled_size": 0.0,
+        "average_fill_price": 0.0,
+        "remaining_size": 3.0,
+    }
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    pos.p1_shares = 3.0
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_006.0)
+    # entry 0.55 -> stop 0.40, arm at 0.45. Mark 0.45 should post a resting GTC sell at 0.40.
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.45, no_bid=0.55, yes_ask=0.46, no_ask=0.56
+    ))
+
+    assert pos.stop_loss_resting_order_id == "test-sell-runner-resting"
+    assert pos.stop_loss_resting_price == pytest.approx(0.40, abs=1e-6)
+    assert client.sell_calls[0]["entry_style"] == "GTC"
+    assert client.sell_calls[0]["price"] == pytest.approx(0.40, abs=1e-6)
+    assert client.sell_calls[0]["refresh_allowance"] is False
+    assert not pos.runner_sos_triggered
+
+
+def test_runner_resting_stop_cancels_on_recovery(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_sell_result = {
+        "exchange_order_id": "test-sell-runner-resting",
+        "status": "LIVE",
+        "filled_size": 0.0,
+        "average_fill_price": 0.0,
+        "remaining_size": 3.0,
+    }
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    pos.p1_shares = 3.0
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    now = [1_006.0]
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: now[0])
+
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.45, no_bid=0.55, yes_ask=0.46, no_ask=0.56
+    ))
+    assert pos.stop_loss_resting_order_id == "test-sell-runner-resting"
+
+    # Recovery above stop + 0.07 = 0.47 should cancel the resting order.
+    now[0] = 1_007.0
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.47, no_bid=0.53, yes_ask=0.48, no_ask=0.54
+    ))
+
+    assert pos.stop_loss_resting_order_id == ""
+    assert client.cancelled_order_ids == ["test-sell-runner-resting"]
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+
+
+def test_runner_resting_stop_retries_with_reported_balance(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_sell_errors = [
+        "Real live order placement failed: signature_type=1:py_clob_client.exceptions.PolyApiException:"
+        "PolyApiException[status_code=400, error_message={'error': 'not enough balance / allowance: "
+        "the balance is not enough -> balance: 2946350, order amount: 3000000'}]"
+    ]
+    client.next_sell_result = {
+        "exchange_order_id": "test-sell-runner-resting-adjusted",
+        "status": "LIVE",
+        "filled_size": 0.0,
+        "average_fill_price": 0.0,
+        "remaining_size": 2.94585,
+    }
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.54, sell_ready=True)
+    pos.p1_shares = 3.0
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_006.0)
+
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.44, no_bid=0.56, yes_ask=0.45, no_ask=0.57
+    ))
+
+    assert pos.stop_loss_resting_order_id == "test-sell-runner-resting-adjusted"
+    assert len(client.sell_calls) == 2
+    assert client.sell_calls[0]["size"] == pytest.approx(3.0, abs=1e-6)
+    assert client.sell_calls[1]["size"] == pytest.approx(2.94585, abs=1e-6)
+    assert client.sell_calls[1]["entry_style"] == "GTC"
+    assert client.sell_calls[1]["price"] == pytest.approx(0.39, abs=1e-6)
+    assert client.sell_calls[0]["refresh_allowance"] is False
+    assert client.sell_calls[1]["refresh_allowance"] is False
+
+
+def test_runner_resting_stop_escalates_to_sweep_after_wait(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_sell_result = {
+        "exchange_order_id": "test-sell-runner-resting",
+        "status": "LIVE",
+        "filled_size": 0.0,
+        "average_fill_price": 0.0,
+        "remaining_size": 3.0,
+    }
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    pos.p1_shares = 3.0
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    async def _fake_sweep_book_sell(**kwargs):
+        return 3.0, 0.39, 0.0
+
+    monkeypatch.setattr(executor, "_sweep_book_sell", _fake_sweep_book_sell)
+    now = [1_006.0]
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: now[0])
+
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.45, no_bid=0.55, yes_ask=0.46, no_ask=0.56
+    ))
+    assert pos.stop_loss_resting_order_id == "test-sell-runner-resting"
+
+    # After the stop is fully breached and the resting order has been live >1.5s,
+    # the runner should cancel the GTC order and escalate into the aggressive sell path.
+    now[0] = 1_008.0
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.39, no_bid=0.61, yes_ask=0.40, no_ask=0.62
+    ))
+
+    assert "test-sell-runner-resting" in client.cancelled_order_ids
+    assert pos.runner_sos_triggered
+    assert pos.phase == BracketPhase.HARD_EXITED
+    assert pos.hard_exit_reason.startswith("RUNNER_SELL_MATCHED@")
+
+
+def test_runner_sell_uses_exchange_filled_shares_not_raw_taking_amount(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    client.next_sell_result = {
+        "exchange_order_id": "test-sell-runner-taking",
+        "status": "MATCHED",
+        "filled_size": 5.0,
+        "average_fill_price": 0.38,
+        "remaining_size": 0.0,
+        "raw": {
+            "takingAmount": "1900000",
+            "price": 0.38,
+        },
+    }
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.49, sell_ready=True)
+    pos.p1_price = pos.p1_fill_price = 0.49
+    pos.p1_shares = 5.0
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_006.0)
+    asyncio.run(executor._runner_sos_buy_opposite(
+        pos, 0.38, 0.62, 0.39, 0.63, reason="DYNAMIC_STOP_SOS"
+    ))
+
+    assert pos.phase == BracketPhase.HARD_EXITED
+    assert pos.runner_sos_triggered
+    assert pos.hard_exit_fill_price == pytest.approx(0.38, abs=1e-6)
+    assert pos.hard_exit_filled_shares == pytest.approx(5.0, abs=1e-6)
+    assert pos.p1_shares == 0.0
+
+
+def test_runner_sos_one_shot_guard(tmp_path, monkeypatch) -> None:
+    """runner_sos_triggered is a one-shot guard — second call is a no-op."""
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+
+    # Fire SOS once
+    asyncio.run(executor._runner_sos_buy_opposite(
+        pos, 0.499, 0.501, 0.502, 0.503, reason="PRE_PROOF_DEFENSE"
+    ))
+    first_sell_count = len(client.sell_calls)
+
+    # Call again — must be a no-op
+    asyncio.run(executor._runner_sos_buy_opposite(
+        pos, 0.499, 0.501, 0.502, 0.503, reason="PRE_PROOF_DEFENSE"
+    ))
+    assert len(client.sell_calls) == first_sell_count, \
+        "second SOS call must not add more sell attempts"
+
+
+def test_runner_sos_keeps_retrying_after_repeated_no_fill(tmp_path, monkeypatch) -> None:
+    """Runner SOS should keep retrying instead of declaring the position unexitable."""
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=True)
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    async def _always_miss(**kwargs):
+        return 0.0, 0.0, kwargs["shares"]
+
+    monkeypatch.setattr(executor, "_sweep_book_sell", _always_miss)
+
+    times = iter([1_050.0, 1_050.3, 1_050.6, 1_050.9, 1_051.2, 1_051.5, 1_051.8, 1_052.1])
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: next(times))
+
+    for _ in range(4):
+        asyncio.run(executor._runner_sos_buy_opposite(
+            pos, 0.49, 0.51, 0.50, 0.52, reason="DYNAMIC_STOP_SOS"
+        ))
+
+    assert pos.runner_sos_sell_attempts >= 4, "runner SOS should keep retrying across ticks"
+    assert not pos.runner_sos_triggered, "runner must not mark unexitable and stop retrying"
+
+
+def test_runner_dynamic_stop_grace_defers_first_five_seconds(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=False)
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_003.0)
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.469, no_bid=0.531, yes_ask=0.472, no_ask=0.533
+    ))
+
+    assert not client.sell_calls, "runner dynamic stop should honor the 5s spread grace"
+    assert not client.buy_calls, "runner must never buy the opposite side during grace"
+    assert not pos.runner_sos_triggered
+
+
+def test_runner_does_not_flip_sell_ready_from_120s_timer(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=False)
+
+    executor._update_post_fill_sell_readiness(pos, 1_130.0)
+
+    assert pos.p1_sell_ready is False, \
+        "runner p1_sell_ready must not be sourced from the legacy 120s timer"
+    assert pos.p1_sell_ready_secs == 0.0
+
+
+def test_runner_phase0_early_hedge_is_disabled(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path, phase0_early_hedge_enabled=True)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=False)
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_006.0)
+    asyncio.run(executor._check_phase0_early_hedge(
+        pos, yes_ask=0.46, no_ask=0.54, yes_bid=0.45, no_bid=0.53
+    ))
+
+    assert not client.buy_calls, "runner phase0 early hedge must never buy the opposite side"
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+
+
+def test_runner_rescue_bracket_is_disabled(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path, rescue_trigger_drop_cents=0.20, rescue_confirm_seconds=0.0)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=False)
+    client.buy_calls.clear(); client.sell_calls.clear()
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_020.0)
+    asyncio.run(executor._check_rescue_bracket(
+        pos, yes_ask=0.34, no_ask=0.66, yes_bid=0.33, no_bid=0.65
+    ))
+
+    assert not client.buy_calls, "runner rescue bracket must be fully disabled"
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+
+
+def test_non_runner_still_flips_sell_ready_from_120s_timer(tmp_path) -> None:
+    client = _DummyClient()
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        min_bracket_shares=1.0,
+        hard_exit_stop_price=0.50,
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    pos = executor.active_positions()[0]
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = False
+
+    executor._update_post_fill_sell_readiness(pos, 1_130.0)
+
+    assert pos.p1_sell_ready is True
+    assert pos.p1_sell_ready_secs == pytest.approx(130.0, abs=1e-6)
+
+
+def test_runner_hard_exit_never_routes_to_settlement_hedge(tmp_path, monkeypatch) -> None:
+    client = _DummyClient()
+    cfg = _runner_cfg(tmp_path)
+    executor = BracketExecutor(cfg, client)
+    pos = _runner_pos(executor, entry=0.55, sell_ready=False)
+
+    async def _boom(*args, **kwargs):
+        raise AssertionError("runner must not route into settlement hedge")
+
+    monkeypatch.setattr(executor, "_check_settlement_hedge", _boom)
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_020.0)
+
+    asyncio.run(executor._check_hard_exit(
+        pos, yes_ask=0.46, no_ask=0.54, yes_bid=0.45, no_bid=0.53
+    ))
+
+    assert pos.phase == BracketPhase.PHASE1_FILLED
+
+
+def test_old_profile_runner_state_machine_never_runs(tmp_path, monkeypatch) -> None:
+    """Old polymarket_btc_5m profile: runner_proof_threshold_cents=0 disables state machine."""
+    client = _DummyClient()
+    # Old profile config — no runner keys set
+    cfg = CryptoDirectionConfig(
+        execute_enabled=True,
+        phase1_shares=5.0,
+        confidence_shares_low=5.0,
+        confidence_shares_mid=5.0,
+        confidence_shares_high=5.0,
+        phase1_max_chase_cents=0.0,
+        min_bracket_shares=1.0,
+        # runner_proof_threshold_cents defaults to 0.0 — state machine disabled
+        bracket_audit_log_path=str(tmp_path / "bracket_trades.jsonl"),
+    )
+    executor = BracketExecutor(cfg, client)
+    asyncio.run(executor.on_signal(_signal_event()))
+    pos = executor.active_positions()[0]
+    pos.p1_fill_price = 0.55
+    pos.p1_filled_at = 1_000.0
+    pos.p1_sell_ready = True
+    pos.window_close_ts = 2_000.0
+
+    monkeypatch.setattr("src.bracket_executor.time.time", lambda: 1_050.0)
+    asyncio.run(executor._check_runner_state_machine(
+        pos, yes_bid=0.499, no_bid=0.501, yes_ask=0.502, no_ask=0.503
+    ))
+
+    assert not pos.runner_sos_triggered, \
+        "old profile with proof_threshold=0 must never trigger runner SOS"
+    assert not pos.runner_proved, "runner_proved must stay False for old profile"
+    assert pos.phase == BracketPhase.PHASE1_FILLED, \
+        "position phase must be unchanged for old profile"

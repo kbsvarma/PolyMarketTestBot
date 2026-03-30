@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 
@@ -118,11 +119,23 @@ class WindowSummary:
     # (e.g. YES) between Phase 1 fill and bracket close.  Shows how far
     # the market moved in our favour before reversing and Phase 2 closing.
     peak_momentum_price: float = 0.0
+    phase1_reached_momentum_price: float = 0.0
+    phase2_reached_momentum_price: float = 0.0
+    reversal_peak_momentum_price: float = 0.0
+    reversal_momentum_price: float = 0.0
+    reversal_action: str = ""
+    reversal_action_attempt_price: float = 0.0
+    reversal_action_fill_price: float = 0.0
     # Rescue timing chain timestamps (0.0 = not applicable)
     p1_filled_at: float = 0.0
     rescue_threshold_hit_at: float = 0.0
     rescue_triggered_at: float = 0.0
     rescue_filled_at: float = 0.0
+    execution_sos_triggered: bool = False
+    execution_sos_reason: str = ""
+    execution_sos_triggered_at: float = 0.0
+    execution_first_sell_call_at: float = 0.0
+    execution_sell_filled_at: float = 0.0
 
     @property
     def move_pct(self) -> float:
@@ -368,10 +381,22 @@ class WindowReportWriter:
         _exec_confidence: int = 0
         _exec_original_correct: Optional[bool] = None
         _exec_peak_momentum: float = 0.0
+        _exec_phase1_reached: float = 0.0
+        _exec_phase2_reached: float = 0.0
+        _exec_reversal_peak: float = 0.0
+        _exec_reversal_momentum: float = 0.0
+        _exec_reversal_action: str = ""
+        _exec_reversal_attempt_price: float = 0.0
+        _exec_reversal_fill_price: float = 0.0
         _exec_p1_filled_at: float = 0.0
         _exec_rescue_threshold_hit: float = 0.0
         _exec_rescue_triggered: float = 0.0
         _exec_rescue_filled: float = 0.0
+        _exec_sos_triggered: bool = False
+        _exec_sos_reason: str = ""
+        _exec_sos_triggered_at: float = 0.0
+        _exec_first_sell_call_at: float = 0.0
+        _exec_sell_filled_at: float = 0.0
 
         if self._live_execution and execution_summary:
             used_actual_execution = True
@@ -438,11 +463,35 @@ class WindowReportWriter:
             _exec_original_correct = execution_summary.get("original_bet_correct")  # None/True/False
             # Peak momentum price
             _exec_peak_momentum = float(execution_summary.get("peak_momentum_price") or 0.0)
+            _exec_phase1_reached = float(
+                execution_summary.get("phase1_reached_momentum_price") or 0.0
+            )
+            _exec_phase2_reached = float(
+                execution_summary.get("phase2_reached_momentum_price") or 0.0
+            )
+            _exec_reversal_peak = float(
+                execution_summary.get("reversal_peak_momentum_price") or 0.0
+            )
+            _exec_reversal_momentum = float(
+                execution_summary.get("reversal_momentum_price") or 0.0
+            )
+            _exec_reversal_action = str(execution_summary.get("reversal_action") or "")
+            _exec_reversal_attempt_price = float(
+                execution_summary.get("reversal_action_attempt_price") or 0.0
+            )
+            _exec_reversal_fill_price = float(
+                execution_summary.get("reversal_action_fill_price") or 0.0
+            )
             # Rescue timing chain
             _exec_p1_filled_at         = float(execution_summary.get("p1_filled_at") or 0.0)
             _exec_rescue_threshold_hit = float(execution_summary.get("rescue_threshold_hit_at") or 0.0)
             _exec_rescue_triggered     = float(execution_summary.get("rescue_triggered_at") or 0.0)
             _exec_rescue_filled        = float(execution_summary.get("rescue_filled_at") or 0.0)
+            _exec_sos_triggered = bool(execution_summary.get("runner_sos_triggered"))
+            _exec_sos_reason = str(execution_summary.get("runner_sos_reason") or "")
+            _exec_sos_triggered_at = float(execution_summary.get("runner_sos_triggered_at") or 0.0)
+            _exec_first_sell_call_at = float(execution_summary.get("runner_sell_first_attempt_ts") or 0.0)
+            _exec_sell_filled_at = float(execution_summary.get("runner_sell_filled_at") or 0.0)
 
         summary = WindowSummary(
             window_ts=window_ts,
@@ -497,10 +546,22 @@ class WindowReportWriter:
             confidence_score=_exec_confidence,
             original_bet_correct=_exec_original_correct,
             peak_momentum_price=_exec_peak_momentum,
+            phase1_reached_momentum_price=_exec_phase1_reached,
+            phase2_reached_momentum_price=_exec_phase2_reached,
+            reversal_peak_momentum_price=_exec_reversal_peak,
+            reversal_momentum_price=_exec_reversal_momentum,
+            reversal_action=_exec_reversal_action,
+            reversal_action_attempt_price=_exec_reversal_attempt_price,
+            reversal_action_fill_price=_exec_reversal_fill_price,
             p1_filled_at=_exec_p1_filled_at,
             rescue_threshold_hit_at=_exec_rescue_threshold_hit,
             rescue_triggered_at=_exec_rescue_triggered,
             rescue_filled_at=_exec_rescue_filled,
+            execution_sos_triggered=_exec_sos_triggered,
+            execution_sos_reason=_exec_sos_reason,
+            execution_sos_triggered_at=_exec_sos_triggered_at,
+            execution_first_sell_call_at=_exec_first_sell_call_at,
+            execution_sell_filled_at=_exec_sell_filled_at,
         )
 
         self._windows.append(summary)
@@ -942,6 +1003,25 @@ def _format_window(w: WindowSummary) -> list[str]:
                 f"phase1_filled={w.execution_phase1_filled} "
                 f"phase2_filled={w.execution_phase2_filled}"
             )
+            if w.execution_phase1_filled:
+                if w.execution_sos_triggered:
+                    sos_extra = []
+                    if w.execution_sos_reason:
+                        sos_extra.append(f"reason=`{w.execution_sos_reason}`")
+                    if w.execution_sos_triggered_at > 0:
+                        sos_extra.append(f"at `{_fmt_ts_et(w.execution_sos_triggered_at)}`")
+                    lines.append("- **SOS:** triggered" + (f" ({' '.join(sos_extra)})" if sos_extra else ""))
+                else:
+                    lines.append("- **SOS:** not triggered")
+                if w.execution_first_sell_call_at > 0:
+                    timing = [f"first call `{_fmt_ts_et(w.execution_first_sell_call_at)}`"]
+                    if w.execution_sell_filled_at > 0:
+                        timing.append(f"filled `{_fmt_ts_et(w.execution_sell_filled_at)}`")
+                        if w.execution_sell_filled_at >= w.execution_first_sell_call_at:
+                            timing.append(
+                                f"delay `{(w.execution_sell_filled_at - w.execution_first_sell_call_at):.1f}s`"
+                            )
+                    lines.append(f"- **Sell timing:** {' · '.join(timing)}")
             if w.execution_phase == "HARD_EXITED":
                 extra: list[str] = []
                 if w.execution_hard_exit_reason:
@@ -979,6 +1059,43 @@ def _format_window(w: WindowSummary) -> list[str]:
                 )
             if execution_refs:
                 lines.append(f"- **Execution refs:** {' '.join(execution_refs)}")
+        if w.execution_p1_fill_price > 0:
+            phase1_text = (
+                f"safe_y reached @ {w.phase1_reached_momentum_price:.3f}"
+                if w.phase1_reached_momentum_price > 0
+                else "safe_y not reached"
+            )
+            phase2_text = (
+                f"ideal_y reached @ {w.phase2_reached_momentum_price:.3f}"
+                if w.phase2_reached_momentum_price > 0
+                else "ideal_y not reached"
+            )
+            peak_before_reversal = (
+                w.reversal_peak_momentum_price
+                if w.reversal_peak_momentum_price > 0
+                else w.peak_momentum_price
+            )
+            action_label = {
+                "SELL_ORIGINAL": "sell original",
+                "FAK_BUY_OPPOSITE": "FAK buy opposite",
+            }.get(w.reversal_action, w.reversal_action.lower().replace("_", " "))
+            summary_parts = [
+                f"P0 @ {w.execution_p1_fill_price:.3f}",
+                phase1_text,
+                phase2_text,
+            ]
+            if peak_before_reversal > 0:
+                summary_parts.append(f"max {peak_before_reversal:.3f}")
+            if w.reversal_momentum_price > 0:
+                summary_parts.append(f"reversal {w.reversal_momentum_price:.3f}")
+            lines.append(f"- **Phase summary:** {' · '.join(summary_parts)}")
+            if action_label:
+                action_parts = [action_label]
+                if w.reversal_action_attempt_price > 0:
+                    action_parts.append(f"attempt @ {w.reversal_action_attempt_price:.3f}")
+                if w.reversal_action_fill_price > 0:
+                    action_parts.append(f"fill @ {w.reversal_action_fill_price:.3f}")
+                lines.append(f"- **Reversal action:** {' · '.join(action_parts)}")
     # --- Peak momentum price (how far price moved in our favour) ---
     if w.signal_fired and w.peak_momentum_price > 0 and w.execution_p1_fill_price > 0:
         _entry   = w.execution_p1_fill_price
@@ -1112,6 +1229,15 @@ def _pct(n: int, d: int) -> str:
 
 def _opp(side: str) -> str:
     return "NO" if side == "YES" else "YES"
+
+
+def _fmt_ts_et(ts: float) -> str:
+    if ts <= 0:
+        return ""
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(ZoneInfo("America/New_York"))
+    hour = dt.hour % 12 or 12
+    suffix = "AM" if dt.hour < 12 else "PM"
+    return f"{hour}:{dt.minute:02d}:{dt.second:02d} {suffix} ET"
 
 
 def _would_fire_with_counterfactual(

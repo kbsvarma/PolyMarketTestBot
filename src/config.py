@@ -476,6 +476,9 @@ class CryptoDirectionConfig(BaseModel):
     # 0.0 = disabled for that tier (falls back to phase1_shares / min_bracket_shares).
     phase1_shares_strong: float = 0.0           # shares when lag_gap >= phase1_size_tier_strong_lag
     phase1_shares_weak: float = 0.0             # shares when lag_gap <  phase1_size_tier_weak_lag
+    # Optional liquidity fallback: if the initial Phase 1 size fails for pure
+    # thin-book / no-match reasons, retry once at this smaller size.
+    phase1_liquidity_fallback_shares: float = 0.0
     phase1_size_tier_strong_lag: float = -0.05  # threshold: lag >= this → strong (15 shares)
     phase1_size_tier_weak_lag: float = -0.10    # threshold: lag <  this → weak  (5 shares)
     # BTC short-term momentum direction filter.
@@ -519,15 +522,20 @@ class CryptoDirectionConfig(BaseModel):
     # Cancelled automatically on hard exit or window close.
     phase2_resting_limit_enabled: bool = False
     phase2_peak_reversal_mode: bool = False   # OG design: buy opposite only on confirmed reversal from peak
-    phase2_peak_reversal_cents: float = 0.03  # buy when momentum falls this many cents from its peak (e.g. YES 0.72→0.69)
+    phase2_peak_reversal_cents: float = 0.03  # legacy shared pullback threshold when state-specific values below are unset
+    # State-specific pullback thresholds for peak-reversal mode.
+    # 0.0 = fall back to phase2_peak_reversal_cents for backward compatibility.
+    phase2_safe_peak_reversal_cents: float = 0.0
+    phase2_ideal_peak_reversal_cents: float = 0.0
     phase2_virtual_arm_from_peak_enabled: bool = False
     phase2_virtual_arm_buffer_cents: float = 0.02
-    phase2_max_entry_price: float = 0.0  # if >0, skip Phase 2 for entries at or above this price (scalp mode)
+    phase2_max_entry_price: float = 0.0  # legacy/no-op; keep for backward-compatible config parsing
     # Entry filter — refuse Phase 1 when Phase 2 is historically unlikely to arm.
     # Based on signal data: lag model arms 17% vs continuation 45%; large gaps
     # (>0.025) arm 0% of the time; <7 minutes leaves too little Phase 2 runway.
     # All three checks are independent; any failing check skips Phase 1 entirely.
     entry_filter_enabled: bool = False
+    entry_filter_shadow_logging_enabled: bool = False
     entry_filter_skip_lag_model: bool = True        # skip entry_model="lag" signals (17% arm rate)
     entry_filter_max_gap_to_ceiling: float = 0.025  # skip if opposite_price - profitable_ceiling > N
     entry_filter_min_minutes_remaining: float = 7.0 # skip if < N minutes left in the window
@@ -572,6 +580,13 @@ class CryptoDirectionConfig(BaseModel):
     rescue_emergency_pre_sell_cap: float = 0.0
     rescue_pre_sell_catastrophe_cap: float = 0.0
     rescue_pre_sell_catastrophe_last_seconds: float = 0.0
+    # Catastrophe pre-sell override: if sells are still blocked by settlement and
+    # a bad opposite-side hedge still materially improves on a full washout,
+    # allow that hedge up to this max locked loss per share. 0.0 = disabled.
+    rescue_pre_sell_catastrophe_max_loss_per_share: float = 0.0
+    # Minimum improvement (vs. holding the unhedged Phase 1 leg to a total loss)
+    # required before the catastrophe pre-sell override may fire.
+    rescue_pre_sell_catastrophe_min_improvement_per_share: float = 0.0
     rescue_post_sell_ready_grace_seconds: float = 0.0
     rescue_post_sell_ready_dead_bid_floor: float = 0.0
     # If entry + opposite_ask > this value when rescue would execute, skip the fill
@@ -586,6 +601,11 @@ class CryptoDirectionConfig(BaseModel):
     rescue_sell_retry_window_seconds: float = 10.0
     rescue_sell_max_attempts_per_window: int = 2
     rescue_sell_max_total_attempts: int = 6
+    # Minimum bid accepted when _ceiling_blocked forces a sell-path rescue.
+    # If the sell book is at trash prices below this floor, latch hold_only and
+    # ride to settlement instead of burning the position for pennies.
+    # 0.0 = disabled (legacy behaviour).  Recommended: 0.15.
+    rescue_sell_minimum_bid: float = 0.0
 
     # ── BTC-lead rescue (early trigger via BTC consecutive ticks) ─────────────
     # When btc_rescue_early_enabled=true, the Polymarket confirmation window is
@@ -648,6 +668,14 @@ class CryptoDirectionConfig(BaseModel):
     # equation check instead of "trigger fired, therefore buy now".
     bracket_budget_enabled: bool = False
     phase2_budget_min_floor_per_share: float = 0.0
+    phase2_budget_floor_tolerance_per_share: float = 0.0
+    # Optional Phase 1/2 reversal ladder: once safe_y/ideal_y has been reached,
+    # let the harvest degrade from target profit -> flat -> small bounded loss
+    # instead of skipping the reversal entirely on the first blocked price.
+    phase2_reversal_budget_ladder_enabled: bool = False
+    phase2_reversal_flat_floor_per_share: float = 0.0
+    phase2_reversal_safe_loss_floor_per_share: float = 0.0
+    phase2_reversal_ideal_loss_floor_per_share: float = 0.0
     rescue_budget_min_floor_per_share: float = -1.0
     rescue_emergency_budget_min_floor_per_share: float = -1.0
     rescue_catastrophe_budget_min_floor_per_share: float = -1.0
@@ -678,6 +706,13 @@ class CryptoDirectionConfig(BaseModel):
     # (which can be 45s) — the crossback must fire quickly when price collapses.
     crossback_min_hold_seconds: float = 3.0        # grace period before crossback can fire (seconds)
     settlement_hedge_enabled: bool = False          # buy opposite side during 120s token settlement window
+    # ── Phase 0 early-failure hedge ───────────────────────────────────────
+    # Defend a clearly failing initial position sooner instead of waiting for
+    # the late rescue collapse zone. Sell first if possible; otherwise use the
+    # same bounded opposite-side FAK path as later harvest stages.
+    phase0_early_hedge_enabled: bool = False
+    phase0_early_hedge_buffer_cents: float = 0.06
+    phase0_early_hedge_min_floor_per_share: float = -0.10
 
     # ── Confirmation gate (signal delay before Phase 1) ───────────────────
     # After the signal fires, sleep this many seconds before placing Phase 1.
@@ -718,6 +753,45 @@ class CryptoDirectionConfig(BaseModel):
     # and exchange acknowledgement. Retries use rescue_max_no_price normally.
     btc_rescue_fill_slippage_cents: float = 0.03
 
+    # ── Runner strategy flags (polymarket_btc_5m_runner profile) ─────────────
+    # Default True/False preserves existing polymarket_btc_5m behaviour when
+    # these keys are absent from config.  Only the runner profile sets them.
+    #
+    # phase2_harvest_enabled: when False, _update_phase2_markers still tracks
+    #   safe_y/ideal_y state every tick but _execute_phase2_harvest is skipped,
+    #   so no opposite-side orders are placed.  Default True = old behaviour.
+    phase2_harvest_enabled: bool = True
+    # Runner-specific post-proof giveback trigger. 0.0 means reuse
+    # runner_proof_threshold_cents (backward-compatible behaviour).
+    runner_peak_giveback_cents: float = 0.0
+    # rescue_phase0_only: when True, rescue is blocked once safe_opposite_price>0
+    #   (i.e. once safe_y is reached).  Proven winners are no longer rescued.
+    #   Default False = rescue fires any time (old behaviour).
+    rescue_phase0_only: bool = False
+    # safe_y_emergency_rescue_enabled: narrow catastrophe gate for the gap where
+    #   safe_y was reached within 120s but position collapses before sells unlock.
+    #   Default False = disabled.  Enable only after log evidence of the scenario.
+    safe_y_emergency_rescue_enabled: bool = False
+    safe_y_emergency_collapse_cents: float = 0.12   # 12c drop from peak triggers emergency
+    safe_y_emergency_max_loss_per_share: float = 0.20  # opposite buy only if bracket ≤ entry+0.20
+
+    # ── Runner profile — proof-line state machine ─────────────────────────────
+    # runner_proof_threshold_cents > 0 enables the state machine (0.0 = disabled,
+    # safe default — all existing profiles unaffected).
+    runner_proof_threshold_cents: float = 0.0    # proof line = entry + this value
+    runner_pre_proof_defense_cents: float = 0.05  # defend at entry - this before proof
+    runner_phase2_markers_enabled: bool = True    # False = kill Phase 2 markers for runner
+    runner_stop_loss_cents: float = 0.0          # dynamic runner stop = entry - this value
+    runner_stop_loss_grace_seconds: float = 0.0  # short fill-noise grace before dynamic stop arms
+    runner_stop_loss_resting_enabled: bool = False
+    runner_stop_loss_resting_arm_cents: float = 0.0     # arm resting sell at stop + this value
+    runner_stop_loss_resting_recovery_cents: float = 0.0  # cancel resting sell if mark recovers above stop + this
+    runner_stop_loss_resting_max_wait_seconds: float = 0.0  # after stop breach, resting order gets this long before aggressive sweep
+    runner_stop_loss_resting_min_shares: float = 0.0  # disable resting GTC stop when position size is smaller than this
+    runner_catastrophic_giveback_enabled: bool = False
+    runner_catastrophic_min_favorable_cents: float = 0.0
+    runner_catastrophic_giveback_cents: float = 0.0
+    runner_catastrophic_proof_buffer_cents: float = 0.0
 
 
 class AppConfig(BaseModel):
@@ -796,10 +870,23 @@ RUNTIME_FILES: dict[str, str] = {
     "logs/crypto_signal_evaluations_pm_btc_5m.jsonl": "",
     "logs/window_report_pm_btc_5m.md": "",
     "logs/bracket_trades_pm_btc_5m.jsonl": "",
+    # Runner strategy (polymarket_btc_5m_runner) — isolated log files
+    "logs/crypto_signal_events_pm_btc_5m_runner.jsonl": "",
+    "logs/crypto_signal_evaluations_pm_btc_5m_runner.jsonl": "",
+    "logs/window_report_pm_btc_5m_runner.md": "",
+    "logs/bracket_trades_pm_btc_5m_runner.jsonl": "",
     "logs/crypto_signal_events_pm_btc_15m.jsonl": "",
     "logs/crypto_signal_evaluations_pm_btc_15m.jsonl": "",
     "logs/window_report_pm_btc_15m.md": "",
     "logs/bracket_trades_pm_btc_15m.jsonl": "",
+    "logs/crypto_signal_events_1h.jsonl": "",
+    "logs/crypto_signal_evaluations_1h.jsonl": "",
+    "logs/window_report_1h.md": "",
+    "logs/bracket_trades_1h.jsonl": "",
+    "logs/crypto_signal_events_pm_btc_1h.jsonl": "",
+    "logs/crypto_signal_evaluations_pm_btc_1h.jsonl": "",
+    "logs/window_report_pm_btc_1h.md": "",
+    "logs/bracket_trades_pm_btc_1h.jsonl": "",
     "logs/crypto_signal_events_kalshi_btc_5m.jsonl": "",
     "logs/crypto_signal_evaluations_kalshi_btc_5m.jsonl": "",
     "logs/window_report_kalshi_btc_5m.md": "",
@@ -891,6 +978,19 @@ def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[st
 def apply_crypto_direction_profile(config: AppConfig, profile_name: str) -> AppConfig:
     """
     Return a copy of AppConfig with crypto_direction overridden by a named profile.
+
+    Supports single-level ``inherits_from`` so a profile can extend another
+    named profile instead of always merging from the base CryptoDirectionConfig
+    defaults.  Example in config.yaml::
+
+        polymarket_btc_5m_runner:
+          inherits_from: polymarket_btc_5m
+          phase2_harvest_enabled: false
+          ...
+
+    Inheritance is resolved before the profile's own keys are applied, so the
+    runner profile always starts from the fully-resolved parent rather than the
+    bare schema defaults.  Only one level of inheritance is supported.
     """
     profiles = config.crypto_direction_profiles or {}
     if profile_name not in profiles:
@@ -899,10 +999,24 @@ def apply_crypto_direction_profile(config: AppConfig, profile_name: str) -> AppC
             f"Unknown crypto profile '{profile_name}'. Available profiles: {available}"
         )
 
-    merged = _deep_merge_dicts(
-        config.crypto_direction.model_dump(),
-        profiles[profile_name],
-    )
+    profile_data = dict(profiles[profile_name])  # shallow copy — we may pop inherits_from
+    parent_name: str | None = profile_data.pop("inherits_from", None)
+
+    if parent_name is not None:
+        # Resolve parent first (no recursive chaining — one level only)
+        if parent_name not in profiles:
+            available = ", ".join(sorted(profiles)) or "<none>"
+            raise KeyError(
+                f"Profile '{profile_name}' declares inherits_from='{parent_name}' "
+                f"but that profile does not exist. Available: {available}"
+            )
+        parent_data = dict(profiles[parent_name])
+        parent_data.pop("inherits_from", None)  # strip any inherits_from on the parent too
+        base = _deep_merge_dicts(config.crypto_direction.model_dump(), parent_data)
+    else:
+        base = config.crypto_direction.model_dump()
+
+    merged = _deep_merge_dicts(base, profile_data)
     profiled_crypto = CryptoDirectionConfig.model_validate(merged)
     return config.model_copy(update={"crypto_direction": profiled_crypto})
 
