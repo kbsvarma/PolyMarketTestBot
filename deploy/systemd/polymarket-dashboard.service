@@ -1,0 +1,25 @@
+[Unit]
+Description=Polymarket bot dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__BOT_USER__
+Group=__BOT_GROUP__
+WorkingDirectory=__BOT_ROOT__
+Environment=POLY_BOT_ROOT=__BOT_ROOT__
+Environment=STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+Environment=POLY_DASHBOARD_HOST=127.0.0.1
+Environment=POLY_DASHBOARD_PORT=8501
+ExecStart=__BOT_ROOT__/scripts/run_polymarket_dashboard.sh
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+SyslogIdentifier=polymarket-dashboard
+
+[Install]
+WantedBy=multi-user.target

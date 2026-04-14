@@ -1,0 +1,24 @@
+[Unit]
+Description=Polymarket RSI bot lane %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__BOT_USER__
+Group=__BOT_GROUP__
+WorkingDirectory=__BOT_ROOT__
+Environment=POLY_BOT_ROOT=__BOT_ROOT__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__BOT_ROOT__/scripts/run_rsi_bot_service.sh %i
+Restart=always
+RestartSec=15
+TimeoutStopSec=45
+KillSignal=SIGINT
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+SyslogIdentifier=polymarket-rsi-%i
+
+[Install]
+WantedBy=multi-user.target
