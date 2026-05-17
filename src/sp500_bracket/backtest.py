@@ -43,15 +43,10 @@ from src.lag_signal import _estimate_fair_p_up
 from src.sp500_bracket.config import SPBracketConfig
 from src.sp500_bracket.news_calendar import in_blackout
 from src.sp500_bracket.seasonality import hourly_vol_multiplier
+from src.sp500_bracket.types import Bar  # re-export
 
 
 _NY = ZoneInfo("America/New_York")
-
-
-@dataclass
-class Bar:
-    epoch: int
-    close: float
 
 
 @dataclass

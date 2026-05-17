@@ -8,6 +8,13 @@ from dataclasses import dataclass, field
 
 
 @dataclass
+class Bar:
+    """A single 1-minute OHLC bar of the upstream cash/futures price."""
+    epoch: int
+    close: float
+
+
+@dataclass
 class Strike:
     ticker: str
     floor_strike: float           # contract pays if SPX >= floor_strike
