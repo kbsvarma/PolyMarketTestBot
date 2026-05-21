@@ -74,11 +74,24 @@ class SPBracketConfig:
     phase2_arm_threshold_static: float = 0.45
     phase2_dynamic_arm_enabled: bool = True
 
+    # --- Distributional portfolio (Edge 1) ---
+    # Trade the full strike ladder by model-vs-market divergence, fractional
+    # Kelly per strike, subject to gross-notional + per-strike caps.
+    portfolio_enabled: bool = False
+    portfolio_bankroll_usd: float = 1000.0
+    portfolio_kelly_fraction: float = 0.25
+    portfolio_min_edge: float = 0.02            # 2¢ per contract after fee
+    portfolio_min_seconds_remaining: float = 300.0
+    portfolio_max_contracts_per_strike: int = 25
+    portfolio_max_strikes_per_window: int = 12
+    portfolio_max_gross_notional: float = 250.0
+
     # --- Logging ---
     signal_event_log: str = "logs/sp_signal_events.jsonl"
     evaluation_log: str = "logs/sp_signal_evaluations.jsonl"
     bracket_log: str = "logs/sp_bracket_trades.jsonl"
     ladder_arb_log: str = "logs/sp_ladder_arb.jsonl"
+    portfolio_log: str = "logs/sp_portfolio.jsonl"
     daily_summary_path: str = "data/sp_bracket_daily_summary.json"
 
     # --- NYSE trading hours (ET minutes-of-day) ---
@@ -99,6 +112,7 @@ def make_nasdaq_config() -> SPBracketConfig:
         evaluation_log="logs/ndx_signal_evaluations.jsonl",
         bracket_log="logs/ndx_bracket_trades.jsonl",
         ladder_arb_log="logs/ndx_ladder_arb.jsonl",
+        portfolio_log="logs/ndx_portfolio.jsonl",
         daily_summary_path="data/ndx_bracket_daily_summary.json",
     )
     return cfg
